@@ -262,6 +262,9 @@ async function getRelatedViaCapacitor(videoId: string): Promise<Track[]> {
   return parseRelatedResults(res.data, videoId);
 }
 
+const INVALIDATE_COOLDOWN_MS = 60 * 1000;
+let lastInvalidateAt = 0;
+
 async function getStreamViaCapacitor(
   videoId: string,
   options?: StreamOptions
@@ -282,6 +285,7 @@ async function getStreamViaCapacitor(
 
   for (const client of STREAM_CLIENTS) {
     try {
+      const useWebPo = (client as { useWebPo?: boolean }).useWebPo === true;
       const clientContext = {
         ...client.context,
         client: {
@@ -301,7 +305,7 @@ async function getStreamViaCapacitor(
           context: clientContext,
           contentCheckOk: true,
           racyCheckOk: true,
-          ...(sessionPoToken || poToken
+          ...(useWebPo && (sessionPoToken || poToken)
             ? { serviceIntegrityDimensions: { poToken: sessionPoToken || poToken } }
             : {}),
         },
@@ -312,6 +316,8 @@ async function getStreamViaCapacitor(
         continue;
       }
 
+      const isLiveContent = Boolean(res.data?.videoDetails?.isLiveContent);
+      const hasHlsManifest = Boolean(res.data?.streamingData?.hlsManifestUrl);
       const adaptiveFormats: any[] = res.data?.streamingData?.adaptiveFormats ?? [];
       const audioFormats = adaptiveFormats
         .filter((f) => typeof f.mimeType === 'string' && f.mimeType.startsWith('audio/') && f.url)
@@ -325,8 +331,12 @@ async function getStreamViaCapacitor(
 
       if (audioFormats.length > 0) {
         const best = audioFormats[0];
+        const contentLength = Number(best.contentLength || 0);
+        if ((isLiveContent || hasHlsManifest) && contentLength <= 0) {
+          throw new Error('สตรีมสด (LIVE) ยังไม่รองรับการเล่นเสียงตรงในโหมดนี้');
+        }
         let finalUrl: string = best.url;
-        if (poToken && !finalUrl.includes('pot=')) {
+        if (useWebPo && poToken && !finalUrl.includes('pot=')) {
           finalUrl += `&pot=${encodeURIComponent(poToken)}`;
         }
         return {
@@ -334,13 +344,20 @@ async function getStreamViaCapacitor(
           mimeType: best.mimeType,
           duration: Number(res.data?.videoDetails?.lengthSeconds || 0),
           userAgent: client.userAgent,
-          contentLength: Number(best.contentLength || 0),
+          contentLength,
         };
+      }
+
+      if (isLiveContent || hasHlsManifest) {
+        throw new Error('สตรีมสด (LIVE) ยังไม่รองรับการเล่นเสียงตรงในโหมดนี้');
       }
 
       lastError = `${client.name}: no direct audio stream`;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
+      if (lastError.includes('สตรีมสด (LIVE)')) {
+        throw new Error(lastError);
+      }
     }
   }
 
@@ -393,6 +410,12 @@ export async function getRelatedTracks(videoId: string): Promise<Track[]> {
   return [];
 }
 
-export function invalidatePoToken(): void {
+export function invalidatePoToken(): boolean {
+  const now = Date.now();
+  if (now - lastInvalidateAt < INVALIDATE_COOLDOWN_MS) {
+    return false;
+  }
+  lastInvalidateAt = now;
   poTokenManager.invalidate();
+  return true;
 }

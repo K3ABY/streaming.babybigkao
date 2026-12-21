@@ -1,8 +1,20 @@
-import type { Playlist, Track } from '../types';
+import type { Playlist, RepeatMode, Track } from '../types';
 
 const RECENT_KEY = 'kao_stream_recent_tracks';
 const LIKED_KEY = 'kao_stream_liked_tracks';
 const PLAYLISTS_KEY = 'kao_stream_playlists';
+const SESSION_KEY = 'kao_stream_session_v1';
+
+export interface SavedSession {
+  queue: Track[];
+  queueIndex: number;
+  currentTime: number;
+  volume: number;
+  isMuted: boolean;
+  shuffle: boolean;
+  repeatMode: RepeatMode;
+  loudnessLeveling: boolean;
+}
 
 function isValidTrack(item: unknown): item is Track {
   if (!item || typeof item !== 'object') return false;
@@ -86,6 +98,70 @@ export function loadPlaylists(): Playlist[] {
 export function savePlaylists(playlists: Playlist[]): void {
   try {
     localStorage.setItem(PLAYLISTS_KEY, JSON.stringify(playlists));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadSession(): SavedSession | null {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedSession>;
+    if (!parsed || typeof parsed !== 'object') return null;
+
+    const queue = Array.isArray(parsed.queue)
+      ? parsed.queue.filter(isValidTrack).map(sanitizeTrack).slice(0, 100)
+      : [];
+    const queueIndex =
+      typeof parsed.queueIndex === 'number' &&
+      parsed.queueIndex >= 0 &&
+      parsed.queueIndex < queue.length
+        ? parsed.queueIndex
+        : queue.length > 0
+          ? 0
+          : -1;
+    const repeatMode: RepeatMode =
+      parsed.repeatMode === 'all' || parsed.repeatMode === 'one' ? parsed.repeatMode : 'off';
+
+    return {
+      queue,
+      queueIndex,
+      currentTime:
+        typeof parsed.currentTime === 'number' && Number.isFinite(parsed.currentTime)
+          ? Math.max(0, parsed.currentTime)
+          : 0,
+      volume:
+        typeof parsed.volume === 'number' && Number.isFinite(parsed.volume)
+          ? Math.max(0, Math.min(1, parsed.volume))
+          : 0.85,
+      isMuted: Boolean(parsed.isMuted),
+      shuffle: Boolean(parsed.shuffle),
+      repeatMode,
+      loudnessLeveling: Boolean(parsed.loudnessLeveling),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveSession(session: SavedSession): void {
+  try {
+    const trimmedQueue = session.queue.slice(0, 100);
+    const safeIndex =
+      session.queueIndex >= 0 && session.queueIndex < trimmedQueue.length
+        ? session.queueIndex
+        : trimmedQueue.length > 0
+          ? 0
+          : -1;
+    localStorage.setItem(
+      SESSION_KEY,
+      JSON.stringify({
+        ...session,
+        queue: trimmedQueue,
+        queueIndex: safeIndex,
+      })
+    );
   } catch {
     // ignore storage quota errors
   }

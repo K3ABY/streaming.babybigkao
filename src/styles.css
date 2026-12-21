@@ -336,6 +336,43 @@ body,
   place-items: center;
 }
 
+.banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.banner-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.offline-banner {
+  background: rgba(255, 193, 7, 0.14);
+  border-color: rgba(255, 193, 7, 0.45);
+  color: #ffe8a1;
+}
+
+.banner-retry-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  color: #ffffff;
+  font-size: 0.78rem;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.banner-retry-btn:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
 .hero-empty {
   display: flex;
   flex-direction: column;

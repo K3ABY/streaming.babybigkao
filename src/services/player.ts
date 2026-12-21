@@ -16,11 +16,13 @@ export interface PlayerCallbacks {
 }
 
 export interface AudioPlayerAdapter {
-  loadAndPlay: (track: Track, stream: StreamResult) => Promise<void>;
+  supportsLoudnessLeveling: boolean;
+  loadAndPlay: (track: Track, stream: StreamResult, startAtSeconds?: number) => Promise<void>;
   play: () => Promise<void>;
   pause: () => Promise<void>;
   seekTo: (seconds: number) => Promise<void>;
   setVolume: (volume: number) => Promise<void>;
+  setLoudnessLeveling: (enabled: boolean) => void;
   stop: () => Promise<void>;
   destroy: () => void;
 }
@@ -94,7 +96,8 @@ function createNativePlayerAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapt
   ];
 
   return {
-    async loadAndPlay(track, stream) {
+    supportsLoudnessLeveling: false,
+    async loadAndPlay(track, stream, startAtSeconds) {
       await NativeAudio.loadAndPlay({
         id: track.id,
         title: track.title,
@@ -106,6 +109,9 @@ function createNativePlayerAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapt
         duration: stream.duration || track.duration || 0,
         contentLength: stream.contentLength || -1,
       });
+      if (startAtSeconds && startAtSeconds > 0.5) {
+        await NativeAudio.seekTo({ position: startAtSeconds }).catch(() => {});
+      }
     },
     async play() {
       await NativeAudio.play();
@@ -118,6 +124,9 @@ function createNativePlayerAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapt
     },
     async setVolume(volume) {
       await NativeAudio.setVolume({ volume: Math.max(0, Math.min(1, volume)) });
+    },
+    setLoudnessLeveling() {
+      // Not applicable on Media3 native adapter
     },
     async stop() {
       await NativeAudio.stop();
@@ -132,15 +141,85 @@ function createNativePlayerAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapt
 
 function createHtmlAudioAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapter {
   const audio = new Audio();
+  // Must be set before assigning src so Web Audio DynamicsCompressor works cleanly with CORS headers
+  audio.crossOrigin = 'anonymous';
   audio.preload = 'auto';
 
-  const onPlay = () =>
+  let loudnessEnabled = false;
+  let audioCtx: AudioContext | null = null;
+  let sourceNode: MediaElementAudioSourceNode | null = null;
+  let compressorNode: DynamicsCompressorNode | null = null;
+  let makeupGainNode: GainNode | null = null;
+  let webAudioFailed = false;
+  let pendingSeekSeconds: number | null = null;
+
+  function ensureWebAudioGraph(): boolean {
+    if (webAudioFailed) return false;
+    if (audioCtx && sourceNode && compressorNode && makeupGainNode) {
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      return true;
+    }
+    try {
+      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) {
+        webAudioFailed = true;
+        return false;
+      }
+      audioCtx = new Ctx();
+      sourceNode = audioCtx.createMediaElementSource(audio);
+      compressorNode = audioCtx.createDynamicsCompressor();
+      compressorNode.threshold.value = -20;
+      compressorNode.knee.value = 24;
+      compressorNode.ratio.value = 4;
+      compressorNode.attack.value = 0.005;
+      compressorNode.release.value = 0.25;
+
+      makeupGainNode = audioCtx.createGain();
+      makeupGainNode.gain.value = 1.3;
+
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      return true;
+    } catch {
+      webAudioFailed = true;
+      return false;
+    }
+  }
+
+  function applyAudioRouting() {
+    if (!audioCtx || !sourceNode || !compressorNode || !makeupGainNode) return;
+    try {
+      sourceNode.disconnect();
+      compressorNode.disconnect();
+      makeupGainNode.disconnect();
+      if (loudnessEnabled) {
+        sourceNode.connect(compressorNode);
+        compressorNode.connect(makeupGainNode);
+        makeupGainNode.connect(audioCtx.destination);
+      } else {
+        sourceNode.connect(audioCtx.destination);
+      }
+    } catch {
+      // Fallback: leave direct route intact
+    }
+  }
+
+  const onPlay = () => {
+    if (loudnessEnabled && ensureWebAudioGraph()) {
+      applyAudioRouting();
+    } else if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
     callbacks.onStateChange({
       isPlaying: true,
       isBuffering: false,
       currentTime: audio.currentTime,
       duration: Number.isFinite(audio.duration) ? audio.duration : 0,
     });
+  };
 
   const onPause = () =>
     callbacks.onStateChange({
@@ -162,6 +241,17 @@ function createHtmlAudioAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapter 
   };
 
   const onLoadedMetadata = () => {
+    if (pendingSeekSeconds !== null && pendingSeekSeconds > 0.5) {
+      const target = Number.isFinite(audio.duration)
+        ? Math.min(pendingSeekSeconds, Math.max(0, audio.duration - 1))
+        : pendingSeekSeconds;
+      pendingSeekSeconds = null;
+      try {
+        audio.currentTime = target;
+      } catch {
+        // ignore seek before ready
+      }
+    }
     const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
     callbacks.onTimeUpdate(audio.currentTime, dur);
   };
@@ -170,7 +260,8 @@ function createHtmlAudioAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapter 
 
   const onError = () => {
     const code = audio.error?.code;
-    const msg = audio.error?.message || (code ? `MediaError code ${code}` : 'Audio playback error');
+    const msg =
+      audio.error?.message || (code ? `MediaError code ${code}` : 'Audio playback error');
     callbacks.onError(msg);
   };
 
@@ -202,7 +293,10 @@ function createHtmlAudioAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapter 
   }
 
   return {
-    async loadAndPlay(track, stream) {
+    supportsLoudnessLeveling: true,
+    async loadAndPlay(track, stream, startAtSeconds) {
+      pendingSeekSeconds = startAtSeconds && startAtSeconds > 0.5 ? startAtSeconds : null;
+      audio.crossOrigin = 'anonymous';
       audio.src = stream.url;
       audio.load();
       await audio.play();
@@ -216,6 +310,9 @@ function createHtmlAudioAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapter 
       }
     },
     async play() {
+      if (audioCtx && audioCtx.state === 'suspended') {
+        await audioCtx.resume().catch(() => {});
+      }
       await audio.play();
     },
     async pause() {
@@ -227,7 +324,18 @@ function createHtmlAudioAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapter 
     async setVolume(volume) {
       audio.volume = Math.max(0, Math.min(1, volume));
     },
+    setLoudnessLeveling(enabled: boolean) {
+      loudnessEnabled = enabled;
+      if (enabled) {
+        if (ensureWebAudioGraph()) {
+          applyAudioRouting();
+        }
+      } else if (audioCtx) {
+        applyAudioRouting();
+      }
+    },
     async stop() {
+      pendingSeekSeconds = null;
       audio.pause();
       audio.removeAttribute('src');
       audio.load();
@@ -243,12 +351,17 @@ function createHtmlAudioAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapter 
       audio.removeEventListener('error', onError);
       audio.removeAttribute('src');
       audio.load();
+      if (audioCtx) {
+        audioCtx.close().catch(() => {});
+        audioCtx = null;
+      }
     },
   };
 }
 
 export function createPlayerAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapter {
-  if (Capacitor.isNativePlatform()) {
+  // Only Android has the Media3 NativeAudio plugin; iOS/iPadOS and Desktop use HTML5 audio
+  if (Capacitor.getPlatform() === 'android') {
     return createNativePlayerAdapter(callbacks);
   }
   return createHtmlAudioAdapter(callbacks);

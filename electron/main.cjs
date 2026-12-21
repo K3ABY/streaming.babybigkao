@@ -1,7 +1,90 @@
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, ipcMain, powerSaveBlocker, Tray, Menu, nativeImage } = require('electron');
 const path = require('path');
 const http = require('http');
 const poTokenManager = require('./poToken.cjs');
+
+const INVALIDATE_COOLDOWN_MS = 60 * 1000;
+const CHUNK_TIMEOUT_MS = 15 * 1000;
+let lastInvalidateAt = 0;
+let mainWindow = null;
+let tray = null;
+let powerBlockerId = null;
+
+// Minimal 16x16 green circle PNG for Windows/macOS/Linux system tray fallback
+const TRAY_ICON_DATA_URL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAbElEQVR42mNgGGjACMR/gfQfNHwAiP+jsUEsJigbg48N/mPRQMoL2AAxLyDj4w0Q8wIyPt4AMS8g4+MNEP9DMg41QPyPzP8PxP/RzMc1AEk+mAb8RzMf1wAk+WAagE8+mAZk/v/A8P8/MgYA3W4z4S5e3qYAAAAASUVORK5CYII=';
+
+function invalidateAuthWithCooldown() {
+  const now = Date.now();
+  if (now - lastInvalidateAt < INVALIDATE_COOLDOWN_MS) {
+    return false;
+  }
+  lastInvalidateAt = now;
+  poTokenManager.invalidate();
+  resetYoutubeJsClient();
+  return true;
+}
+
+function setPowerBlockerActive(active) {
+  if (active) {
+    if (powerBlockerId === null || !powerSaveBlocker.isStarted(powerBlockerId)) {
+      powerBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+    }
+  } else if (powerBlockerId !== null) {
+    if (powerSaveBlocker.isStarted(powerBlockerId)) {
+      powerSaveBlocker.stop(powerBlockerId);
+    }
+    powerBlockerId = null;
+  }
+}
+
+function isTransientNetworkError(err) {
+  if (!err) return false;
+  const name = String(err.name || '');
+  const code = String(err.code || err.cause?.code || '');
+  const msg = String(err.message || '');
+  return (
+    name === 'TimeoutError' ||
+    name === 'TypeError' ||
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EAI_AGAIN' ||
+    code === 'UND_ERR_CONNECT_TIMEOUT' ||
+    code === 'UND_ERR_BODY_TIMEOUT' ||
+    msg.includes('timed out') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('fetch failed')
+  );
+}
+
+async function readWithTimeout(reader, timeoutMs, abortSignal) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`Stream read timed out after ${timeoutMs}ms`);
+          err.name = 'TimeoutError';
+          reject(err);
+        }, timeoutMs);
+        if (abortSignal) {
+          abortSignal.addEventListener(
+            'abort',
+            () => {
+              const err = new Error('Aborted');
+              err.name = 'AbortError';
+              reject(err);
+            },
+            { once: true }
+          );
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 const INNERTUBE_API_BASE = 'https://www.youtube.com/youtubei/v1';
 
@@ -527,9 +610,22 @@ function startAudioProxy() {
       });
 
       try {
+        const CORS_HEADERS = {
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
+          'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+          'Access-Control-Allow-Headers': 'Range',
+        };
+
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204, CORS_HEADERS);
+          res.end();
+          return;
+        }
+
         const parsed = new URL(req.url || '/', 'http://127.0.0.1');
         if (!parsed.pathname.startsWith('/stream/')) {
-          res.writeHead(404);
+          res.writeHead(404, CORS_HEADERS);
           res.end('Not found');
           return;
         }
@@ -541,23 +637,25 @@ function startAudioProxy() {
         if (!totalSize) {
           let probe = await fetch(stream.url, {
             headers: { 'User-Agent': stream.userAgent, Range: 'bytes=0-1023' },
-            signal: abortController.signal,
+            signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(CHUNK_TIMEOUT_MS)]),
           });
           if (probe.status === 403 || probe.status === 410) {
             await probe.body?.cancel().catch(() => {});
             evictStreamCache(videoId);
-            poTokenManager.invalidate();
-            resetYoutubeJsClient();
+            invalidateAuthWithCooldown();
             stream = await resolveAudioStream(videoId);
             totalSize = stream.contentLength;
             if (!totalSize) {
               probe = await fetch(stream.url, {
                 headers: { 'User-Agent': stream.userAgent, Range: 'bytes=0-1023' },
-                signal: abortController.signal,
+                signal: AbortSignal.any([
+                  abortController.signal,
+                  AbortSignal.timeout(CHUNK_TIMEOUT_MS),
+                ]),
               });
               if (probe.status === 403 || probe.status === 410) {
                 await probe.body?.cancel().catch(() => {});
-                res.writeHead(probe.status);
+                res.writeHead(probe.status, CORS_HEADERS);
                 res.end(`Upstream HTTP ${probe.status}`);
                 return;
               }
@@ -580,8 +678,8 @@ function startAudioProxy() {
         }
 
         if (!totalSize) {
-          res.writeHead(502);
-          res.end('Unable to determine audio size');
+          res.writeHead(502, CORS_HEADERS);
+          res.end('สตรีมสด (LIVE) ยังไม่รองรับการเล่นเสียงตรงในโหมดนี้');
           return;
         }
 
@@ -597,7 +695,7 @@ function startAudioProxy() {
             if (match[2]) end = Math.min(Number(match[2]), totalSize - 1);
           }
           if (start >= totalSize) {
-            res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
+            res.writeHead(416, { ...CORS_HEADERS, 'Content-Range': `bytes */${totalSize}` });
             res.end();
             return;
           }
@@ -607,6 +705,7 @@ function startAudioProxy() {
           if (res.headersSent) return;
           if (rangeHeader) {
             res.writeHead(206, {
+              ...CORS_HEADERS,
               'Content-Type': contentType,
               'Content-Length': String(end - start + 1),
               'Content-Range': `bytes ${start}-${end}/${totalSize}`,
@@ -614,6 +713,7 @@ function startAudioProxy() {
             });
           } else {
             res.writeHead(200, {
+              ...CORS_HEADERS,
               'Content-Type': contentType,
               'Content-Length': String(totalSize),
               'Accept-Ranges': 'bytes',
@@ -627,14 +727,46 @@ function startAudioProxy() {
           return;
         }
 
-        const fetchChunk = (from, to) =>
-          fetch(stream.url, {
+        const fetchChunkBuffer = async (from, to) => {
+          const upstream = await fetch(stream.url, {
             headers: {
               'User-Agent': stream.userAgent,
               Range: `bytes=${from}-${to}`,
             },
-            signal: abortController.signal,
+            signal: AbortSignal.any([
+              abortController.signal,
+              AbortSignal.timeout(CHUNK_TIMEOUT_MS),
+            ]),
           });
+
+          if (!upstream.ok && upstream.status !== 206) {
+            await upstream.body?.cancel().catch(() => {});
+            return { status: upstream.status, buffer: null };
+          }
+
+          // Download full 512KB chunk into RAM (~80ms) and close upstream immediately
+          // so <audio> drain backpressure can never trigger AbortSignal.timeout(15s)
+          const arrBuf = await upstream.arrayBuffer();
+          return { status: upstream.status, buffer: Buffer.from(arrBuf) };
+        };
+
+        const writeBufferSmoothly = async (buf) => {
+          const SLICE = 64 * 1024;
+          for (let offset = 0; offset < buf.length && !closed; offset += SLICE) {
+            const slice = buf.subarray(offset, Math.min(offset + SLICE, buf.length));
+            if (!res.write(slice)) {
+              await new Promise((r) => {
+                const onDone = () => {
+                  res.removeListener('drain', onDone);
+                  res.removeListener('close', onDone);
+                  r();
+                };
+                res.once('drain', onDone);
+                res.once('close', onDone);
+              });
+            }
+          }
+        };
 
         let pos = start;
         let retriedAuth = false;
@@ -643,26 +775,38 @@ function startAudioProxy() {
         try {
           while (pos <= end && !closed) {
             const chunkEnd = Math.min(pos + CHUNK_SIZE - 1, end);
-            let upstream;
+            let result;
 
-            if (nextPromise) {
-              const prefetched = await nextPromise;
-              nextPromise = null;
-              if (prefetched.err) throw prefetched.err;
-              upstream = prefetched.res;
-            } else {
-              upstream = await fetchChunk(pos, chunkEnd);
+            const obtainChunk = async () => {
+              if (nextPromise) {
+                const prefetched = await nextPromise;
+                nextPromise = null;
+                if (prefetched.err) throw prefetched.err;
+                return prefetched.res;
+              }
+              return fetchChunkBuffer(pos, chunkEnd);
+            };
+
+            try {
+              result = await obtainChunk();
+            } catch (err) {
+              if (!closed && isTransientNetworkError(err)) {
+                console.warn(
+                  `[KaoStream] Transient chunk error at byte ${pos}, retrying once...`
+                );
+                result = await fetchChunkBuffer(pos, chunkEnd);
+              } else {
+                throw err;
+              }
             }
 
-            if ((upstream.status === 403 || upstream.status === 410) && !retriedAuth) {
+            if ((result.status === 403 || result.status === 410) && !retriedAuth) {
               retriedAuth = true;
               console.warn(
-                `[KaoStream] Upstream HTTP ${upstream.status} on ${videoId} (${stream.clientName}, itag=${stream.itag}) at byte ${pos}/${totalSize}, refreshing...`
+                `[KaoStream] Upstream HTTP ${result.status} on ${videoId} (${stream.clientName}, itag=${stream.itag}) at byte ${pos}/${totalSize}, refreshing...`
               );
-              await upstream.body?.cancel().catch(() => {});
               evictStreamCache(videoId);
-              poTokenManager.invalidate();
-              resetYoutubeJsClient();
+              invalidateAuthWithCooldown();
               const refreshed = await resolveAudioStream(videoId);
               if (
                 res.headersSent &&
@@ -673,57 +817,37 @@ function startAudioProxy() {
                 );
               }
               stream = refreshed;
-              upstream = await fetchChunk(pos, chunkEnd);
+              result = await fetchChunkBuffer(pos, chunkEnd);
             }
 
-            if (upstream.status === 403 || upstream.status === 410) {
+            if (result.status === 403 || result.status === 410) {
               console.warn(
-                `[KaoStream] Cutoff HTTP ${upstream.status} on ${videoId} (${stream.clientName}, itag=${stream.itag}) at byte ${pos}/${totalSize}`
+                `[KaoStream] Cutoff HTTP ${result.status} on ${videoId} (${stream.clientName}, itag=${stream.itag}) at byte ${pos}/${totalSize}`
               );
               evictStreamCache(videoId);
-              throw new Error(`Upstream HTTP ${upstream.status} at byte ${pos}`);
+              throw new Error(`Upstream HTTP ${result.status} at byte ${pos}`);
             }
 
-            if (!upstream.ok && upstream.status !== 206) {
-              throw new Error(`Upstream HTTP ${upstream.status} at byte ${pos}`);
+            if (!result.buffer) {
+              throw new Error(`Upstream HTTP ${result.status} at byte ${pos}`);
             }
 
             sendHeaders();
 
+            // Prefetch next 512KB chunk into RAM while writing current chunk smoothly
             const nextPos = chunkEnd + 1;
             if (nextPos <= end && !closed) {
               const nextEnd = Math.min(nextPos + CHUNK_SIZE - 1, end);
-              nextPromise = fetchChunk(nextPos, nextEnd)
+              nextPromise = fetchChunkBuffer(nextPos, nextEnd)
                 .then((r) => ({ res: r, err: null }))
                 .catch((err) => ({ res: null, err }));
             }
 
-            if (upstream.body) {
-              const reader = upstream.body.getReader();
-              while (!closed) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (!res.write(Buffer.from(value))) {
-                  await new Promise((r) => {
-                    const onDone = () => {
-                      res.removeListener('drain', onDone);
-                      res.removeListener('close', onDone);
-                      r();
-                    };
-                    res.once('drain', onDone);
-                    res.once('close', onDone);
-                  });
-                }
-              }
-            }
+            await writeBufferSmoothly(result.buffer);
             pos = nextPos;
           }
         } finally {
-          if (nextPromise) {
-            nextPromise
-              .then((p) => p?.res?.body?.cancel().catch(() => {}))
-              .catch(() => {});
-          }
+          nextPromise = null;
         }
 
         if (!closed && res.headersSent) res.end();
@@ -731,7 +855,7 @@ function startAudioProxy() {
         if (closed || err?.name === 'AbortError') return;
         console.error('[KaoStream] Proxy error:', err?.message || err);
         if (!res.headersSent) {
-          res.writeHead(500);
+          res.writeHead(500, { 'Access-Control-Allow-Origin': '*' });
           res.end(err?.message || 'Stream error');
         } else {
           res.destroy();
@@ -746,6 +870,54 @@ function startAudioProxy() {
   });
 }
 
+function createTray() {
+  if (tray) return;
+  try {
+    const icon = nativeImage.createFromDataURL(TRAY_ICON_DATA_URL);
+    tray = new Tray(icon);
+    tray.setToolTip('Kao Stream');
+
+    const toggleWindow = () => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        createWindow();
+        return;
+      }
+      if (mainWindow.isVisible()) {
+        mainWindow.hide();
+      } else {
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    };
+
+    const sendCommand = (cmd) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('tray:command', cmd);
+      }
+    };
+
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: 'Show / Hide', click: toggleWindow },
+        { type: 'separator' },
+        { label: 'Play / Pause', click: () => sendCommand('toggle-play') },
+        { label: 'Next Track', click: () => sendCommand('next') },
+        { type: 'separator' },
+        {
+          label: 'Quit',
+          click: () => {
+            app.quit();
+          },
+        },
+      ])
+    );
+
+    tray.on('click', toggleWindow);
+  } catch (err) {
+    console.warn('[KaoStream] Tray init skipped:', err?.message || err);
+  }
+}
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 1180,
@@ -758,7 +930,13 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      backgroundThrottling: false,
     },
+  });
+
+  mainWindow = win;
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null;
   });
 
   if (process.env.VITE_DEV_SERVER_URL) {
@@ -791,7 +969,18 @@ app.whenReady().then(async () => {
     return getRelatedTracks(videoId);
   });
 
+  ipcMain.handle('app:setPlaybackActive', (_event, active) => {
+    setPowerBlockerActive(Boolean(active));
+  });
+
   createWindow();
+  createTray();
+
+  // Non-blocking startup pre-warm so the first track starts faster
+  poTokenManager
+    .getTokens()
+    .then((t) => getYoutubeJsClient(t?.visitorData, t?.sessionPoToken))
+    .catch(() => {});
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -799,12 +988,18 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
+  setPowerBlockerActive(false);
+  if (tray) {
+    tray.destroy();
+    tray = null;
+  }
   resetYoutubeJsClient();
   poTokenManager.destroy();
   if (proxyServer) proxyServer.close();
 });
 
 app.on('window-all-closed', () => {
+  setPowerBlockerActive(false);
   resetYoutubeJsClient();
   poTokenManager.destroy();
   if (proxyServer) proxyServer.close();

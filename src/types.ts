@@ -29,10 +29,14 @@ export interface StreamResult {
   contentLength?: number;
 }
 
+export type TrayCommand = 'toggle-play' | 'next';
+
 export interface KaoBridge {
   search: (query: string) => Promise<Track[]>;
   getStreamUrl: (videoId: string, options?: StreamOptions) => Promise<StreamResult>;
   getRelated: (videoId: string) => Promise<Track[]>;
+  setPlaybackActive?: (active: boolean) => Promise<void>;
+  onTrayCommand?: (callback: (command: TrayCommand) => void) => () => void;
   platform: string;
 }
 

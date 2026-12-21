@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import {
+  AudioLines,
   ChevronDown,
   Heart,
   Home,
   ListMusic,
-  ListPlus,
   Loader2,
   Maximize2,
   Music,
@@ -12,9 +13,9 @@ import {
   Pencil,
   Play,
   Plus,
-  Radio,
   Repeat,
   Repeat1,
+  RotateCw,
   Search,
   Shuffle,
   SkipBack,
@@ -22,27 +23,39 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  WifiOff,
   X,
 } from 'lucide-react';
+import { SeekBar } from './components/SeekBar';
+import { TrackRow } from './components/TrackRow';
+import { playbackTimeStore } from './services/playbackTimeStore';
 import { createPlayerAdapter, type AudioPlayerAdapter } from './services/player';
 import {
   createPlaylistObject,
   loadLikedTracks,
   loadPlaylists,
   loadRecentTracks,
+  loadSession,
   saveLikedTracks,
   savePlaylists,
   saveRecentTracks,
+  saveSession,
 } from './services/storage';
 import {
-  formatDuration,
   getAudioStream,
   getRelatedTracks,
+  invalidatePoToken,
   searchYouTube,
 } from './services/youtube';
 import type { Playlist, RepeatMode, Track } from './types';
 
 type ActiveTab = 'search' | 'liked' | 'playlists';
+
+const MAX_BEHIND = 20;
+const MAX_AHEAD = 80;
+const MAX_PLAYED_HISTORY = 100;
+const MAX_CONSECUTIVE_FAILURES = 3;
+const STALL_TIMEOUT_MS = 15_000;
 
 const QUICK_SEARCHES = [
   'Three Man Down',
@@ -53,7 +66,24 @@ const QUICK_SEARCHES = [
   'The Weeknd',
 ];
 
+function boundQueue(tracks: Track[], index: number): { queue: Track[]; queueIndex: number } {
+  if (tracks.length === 0) return { queue: [], queueIndex: -1 };
+  let safeIdx = Math.max(0, Math.min(index, tracks.length - 1));
+  let start = 0;
+  if (safeIdx > MAX_BEHIND) {
+    start = safeIdx - MAX_BEHIND;
+    safeIdx -= start;
+  }
+  const end = Math.min(tracks.length, start + safeIdx + MAX_AHEAD + 1);
+  return {
+    queue: tracks.slice(start, end),
+    queueIndex: safeIdx,
+  };
+}
+
 export default function App() {
+  const initialSession = useMemo(() => loadSession(), []);
+
   // Navigation & Library
   const [activeTab, setActiveTab] = useState<ActiveTab>('search');
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
@@ -67,49 +97,89 @@ export default function App() {
   const [renameValue, setRenameValue] = useState('');
   const [playlistPickerTrack, setPlaylistPickerTrack] = useState<Track | null>(null);
 
-  // Search
+  // Search & Status
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<Track[]>([]);
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [isOffline, setIsOffline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? !navigator.onLine : false
+  );
 
-  // Playback & Decoupled Queue
-  const [queue, setQueue] = useState<Track[]>([]);
-  const [queueIndex, setQueueIndex] = useState(-1);
-  const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
+  // Playback & Decoupled Queue (restored paused from saved session if present)
+  const [queue, setQueue] = useState<Track[]>(() => initialSession?.queue ?? []);
+  const [queueIndex, setQueueIndex] = useState<number>(() => initialSession?.queueIndex ?? -1);
+  const [currentTrack, setCurrentTrack] = useState<Track | null>(() => {
+    if (
+      initialSession &&
+      initialSession.queueIndex >= 0 &&
+      initialSession.queueIndex < initialSession.queue.length
+    ) {
+      return initialSession.queue[initialSession.queueIndex];
+    }
+    return null;
+  });
   const [loadingTrackId, setLoadingTrackId] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-  const [volume, setVolume] = useState(0.85);
-  const [isMuted, setIsMuted] = useState(false);
-  const [shuffle, setShuffle] = useState(false);
-  const [repeatMode, setRepeatMode] = useState<RepeatMode>('off');
+  const [volume, setVolume] = useState<number>(() => initialSession?.volume ?? 0.85);
+  const [isMuted, setIsMuted] = useState<boolean>(() => initialSession?.isMuted ?? false);
+  const [shuffle, setShuffle] = useState<boolean>(() => initialSession?.shuffle ?? false);
+  const [repeatMode, setRepeatMode] = useState<RepeatMode>(
+    () => initialSession?.repeatMode ?? 'off'
+  );
+  const [loudnessLeveling, setLoudnessLeveling] = useState<boolean>(
+    () => initialSession?.loudnessLeveling ?? false
+  );
+  const [supportsLoudness, setSupportsLoudness] = useState(false);
   const [autoplayLoading, setAutoplayLoading] = useState(false);
 
   // Overlays
   const [fullScreenOpen, setFullScreenOpen] = useState(false);
   const [queueDrawerOpen, setQueueDrawerOpen] = useState(false);
 
-  // Refs for race-condition prevention & stable media callbacks
+  // Refs for race-condition prevention, resilience, and zero-rerender time tracking
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const playerRef = useRef<AudioPlayerAdapter | null>(null);
   const loadGenerationRef = useRef(0);
-  const playedIdsRef = useRef<Set<string>>(new Set());
-  const currentTimeRef = useRef(0);
-  const queueRef = useRef<Track[]>([]);
-  const queueIndexRef = useRef(-1);
-  const currentTrackRef = useRef<Track | null>(null);
-  const shuffleRef = useRef(false);
-  const repeatModeRef = useRef<RepeatMode>('off');
+  const playedHistoryRef = useRef<string[]>([]);
+  const consecutiveFailuresRef = useRef(0);
+  const recoveredTrackIdRef = useRef<string | null>(null);
+  const autoSkipTimerRef = useRef<number | null>(null);
+  const preResolvedIdRef = useRef<string | null>(null);
+  const resumedNeedsLoadRef = useRef<boolean>(Boolean(initialSession && initialSession.queueIndex >= 0));
+  const resumePositionRef = useRef<number>(initialSession?.currentTime ?? 0);
+  const pausedByOfflineRef = useRef<boolean>(false);
+
+  // Watchdog refs
+  const lastProgressValueRef = useRef<number>(0);
+  const lastProgressAtRef = useRef<number>(Date.now());
+
+  // State mirror refs for stable callbacks
+  const queueRef = useRef<Track[]>(queue);
+  const queueIndexRef = useRef<number>(queueIndex);
+  const currentTrackRef = useRef<Track | null>(currentTrack);
+  const isPlayingRef = useRef<boolean>(isPlaying);
+  const shuffleRef = useRef<boolean>(shuffle);
+  const repeatModeRef = useRef<RepeatMode>(repeatMode);
+  const volumeRef = useRef<number>(volume);
+  const isMutedRef = useRef<boolean>(isMuted);
+  const loudnessRef = useRef<boolean>(loudnessLeveling);
+  const likedTracksRef = useRef<Track[]>(likedTracks);
+  const recentTracksRef = useRef<Track[]>(recentTracks);
   const toastTimerRef = useRef<number | null>(null);
 
-  currentTimeRef.current = currentTime;
   queueRef.current = queue;
   queueIndexRef.current = queueIndex;
   currentTrackRef.current = currentTrack;
+  isPlayingRef.current = isPlaying;
   shuffleRef.current = shuffle;
   repeatModeRef.current = repeatMode;
+  volumeRef.current = volume;
+  isMutedRef.current = isMuted;
+  loudnessRef.current = loudnessLeveling;
+  likedTracksRef.current = likedTracks;
+  recentTracksRef.current = recentTracks;
 
   const likedIdSet = useMemo(() => new Set(likedTracks.map((t) => t.id)), [likedTracks]);
   const selectedPlaylist = useMemo(
@@ -117,7 +187,15 @@ export default function App() {
     [playlists, selectedPlaylistId]
   );
 
-  // Persist localStorage
+  // Restore saved playback position into external time store on mount
+  useEffect(() => {
+    if (initialSession && initialSession.queueIndex >= 0) {
+      const t = initialSession.queue[initialSession.queueIndex];
+      playbackTimeStore.reset(t?.duration || 0, initialSession.currentTime || 0);
+    }
+  }, [initialSession]);
+
+  // Persist libraries
   useEffect(() => {
     saveRecentTracks(recentTracks);
   }, [recentTracks]);
@@ -130,17 +208,70 @@ export default function App() {
     savePlaylists(playlists);
   }, [playlists]);
 
-  function showToast(message: string) {
+  // Sync Electron powerSaveBlocker with active playback
+  useEffect(() => {
+    window.kaoBridge?.setPlaybackActive?.(isPlaying).catch(() => {});
+  }, [isPlaying]);
+
+  const showToast = useCallback((message: string) => {
     setToast(message);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2200);
-  }
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2400);
+  }, []);
 
-  // Stable callback ref so MediaSession / NativeAudio listeners never re-register on timeUpdate
+  const recordPlayedId = useCallback((videoId: string) => {
+    const list = playedHistoryRef.current.filter((id) => id !== videoId);
+    list.push(videoId);
+    if (list.length > MAX_PLAYED_HISTORY) {
+      list.splice(0, list.length - MAX_PLAYED_HISTORY);
+    }
+    playedHistoryRef.current = list;
+  }, []);
+
+  const clearAutoSkipTimer = useCallback(() => {
+    if (autoSkipTimerRef.current) {
+      window.clearTimeout(autoSkipTimerRef.current);
+      autoSkipTimerRef.current = null;
+    }
+  }, []);
+
+  const persistCurrentSession = useCallback(() => {
+    const { currentTime } = playbackTimeStore.getSnapshot();
+    saveSession({
+      queue: queueRef.current,
+      queueIndex: queueIndexRef.current,
+      currentTime,
+      volume: volumeRef.current,
+      isMuted: isMutedRef.current,
+      shuffle: shuffleRef.current,
+      repeatMode: repeatModeRef.current,
+      loudnessLeveling: loudnessRef.current,
+    });
+  }, []);
+
+  // Debounced session persistence every 5s + on beforeunload / visibilitychange
+  useEffect(() => {
+    const interval = window.setInterval(persistCurrentSession, 5000);
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') persistCurrentSession();
+    };
+    window.addEventListener('beforeunload', persistCurrentSession);
+    document.addEventListener('visibilitychange', onHide);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('beforeunload', persistCurrentSession);
+      document.removeEventListener('visibilitychange', onHide);
+    };
+  }, [persistCurrentSession]);
+
+  // Stable callback ref so MediaSession / NativeAudio / Tray listeners never re-register
   const transportRef = useRef({
     onEnded: () => {},
     onNext: () => {},
     onPrev: () => {},
+    onTogglePlay: () => {},
+    onPlaybackError: (_msg: string) => {},
+    onTimeTick: (_time: number, _dur: number) => {},
   });
 
   // Initialize unified player adapter ONCE
@@ -148,49 +279,485 @@ export default function App() {
     const adapter = createPlayerAdapter({
       onStateChange: (state) => {
         setIsPlaying(state.isPlaying);
-        if (typeof state.currentTime === 'number' && Number.isFinite(state.currentTime)) {
-          setCurrentTime(state.currentTime);
+        if (typeof state.currentTime === 'number' || typeof state.duration === 'number') {
+          const prev = playbackTimeStore.getSnapshot();
+          playbackTimeStore.setTime(
+            state.currentTime ?? prev.currentTime,
+            state.duration ?? prev.duration
+          );
         }
-        if (
-          typeof state.duration === 'number' &&
-          Number.isFinite(state.duration) &&
-          state.duration > 0
-        ) {
-          setDuration(state.duration);
+        if (state.isPlaying) {
+          lastProgressAtRef.current = Date.now();
         }
       },
       onTimeUpdate: (time, dur) => {
-        setCurrentTime(time);
-        if (Number.isFinite(dur) && dur > 0) {
-          setDuration(dur);
-        }
+        playbackTimeStore.setTime(time, dur);
+        transportRef.current.onTimeTick(time, dur);
       },
       onEnded: () => transportRef.current.onEnded(),
       onNextRequested: () => transportRef.current.onNext(),
       onPrevRequested: () => transportRef.current.onPrev(),
-      onError: (message) => {
-        setIsPlaying(false);
-        setLoadingTrackId(null);
-        setError(`เกิดข้อผิดพลาดในการเล่นเสียง: ${message}`);
-      },
+      onError: (message) => transportRef.current.onPlaybackError(message),
     });
 
     playerRef.current = adapter;
-    adapter.setVolume(volume).catch(() => {});
+    setSupportsLoudness(adapter.supportsLoudnessLeveling);
+    adapter.setVolume(isMutedRef.current ? 0 : volumeRef.current).catch(() => {});
+    adapter.setLoudnessLeveling(loudnessRef.current);
 
     return () => {
+      clearAutoSkipTimer();
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       adapter.destroy();
       playerRef.current = null;
     };
+  }, [clearAutoSkipTimer]);
+
+  // Sync audio volume & loudness leveling
+  useEffect(() => {
+    playerRef.current?.setVolume(isMuted ? 0 : volume).catch(() => {});
+  }, [volume, isMuted]);
+
+  useEffect(() => {
+    playerRef.current?.setLoudnessLeveling(loudnessLeveling);
+  }, [loudnessLeveling]);
+
+  // Electron System Tray commands
+  useEffect(() => {
+    const unsubscribe = window.kaoBridge?.onTrayCommand?.((cmd) => {
+      if (cmd === 'toggle-play') {
+        transportRef.current.onTogglePlay();
+      } else if (cmd === 'next') {
+        transportRef.current.onNext();
+      }
+    });
+    return () => {
+      unsubscribe?.();
+    };
   }, []);
 
-  // Sync audio volume
-  useEffect(() => {
+  const startTrackPlayback = useCallback(
+    async (
+      track: Track,
+      opts?: { resumeAt?: number; isRecovery?: boolean }
+    ) => {
+      const player = playerRef.current;
+      if (!player) return;
+
+      clearAutoSkipTimer();
+      resumedNeedsLoadRef.current = false;
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        pausedByOfflineRef.current = true;
+        setIsOffline(true);
+        setIsPlaying(false);
+        setLoadingTrackId(null);
+        setCurrentTrack(track);
+        setError('ออฟไลน์ — กำลังรอการเชื่อมต่อ...');
+        return;
+      }
+
+      const generation = ++loadGenerationRef.current;
+      const resumeAt = opts?.resumeAt && opts.resumeAt > 0.5 ? opts.resumeAt : 0;
+
+      setError(null);
+      setLoadingTrackId(track.id);
+      setCurrentTrack(track);
+      playbackTimeStore.reset(track.isLive ? 0 : track.duration || 0, resumeAt);
+      lastProgressValueRef.current = resumeAt;
+      lastProgressAtRef.current = Date.now();
+      preResolvedIdRef.current = null;
+
+      if (!opts?.isRecovery) {
+        recoveredTrackIdRef.current = null;
+      }
+
+      try {
+        const stream = await getAudioStream(track.id);
+        if (generation !== loadGenerationRef.current) return;
+
+        await player.loadAndPlay(track, stream, resumeAt);
+        if (generation !== loadGenerationRef.current) return;
+
+        pausedByOfflineRef.current = false;
+        recordPlayedId(track.id);
+        setRecentTracks((prev) => {
+          const filtered = prev.filter((t) => t.id !== track.id);
+          return [track, ...filtered].slice(0, 20);
+        });
+      } catch (err) {
+        if (generation !== loadGenerationRef.current) return;
+        const msg = err instanceof Error ? err.message : 'Unknown error';
+        transportRef.current.onPlaybackError(`เล่นเพลง "${track.title}" ไม่ได้: ${msg}`);
+      } finally {
+        if (generation === loadGenerationRef.current) {
+          setLoadingTrackId(null);
+        }
+      }
+    },
+    [clearAutoSkipTimer, recordPlayedId]
+  );
+
+  const advanceTrack = useCallback(
+    async (isAutoEnd: boolean) => {
+      const q = queueRef.current;
+      const idx = queueIndexRef.current;
+      const current = currentTrackRef.current;
+      const mode = repeatModeRef.current;
+      const isShuffle = shuffleRef.current;
+
+      if (!current) return;
+
+      // Repeat One on natural track end
+      if (isAutoEnd && mode === 'one') {
+        const player = playerRef.current;
+        if (player) {
+          await player.seekTo(0).catch(() => {});
+          await player.play().catch(() => {});
+        }
+        return;
+      }
+
+      if (q.length === 0) return;
+
+      // Shuffle mode: pick another non-live track in queue
+      if (isShuffle && q.length > 1) {
+        let nextIdx = idx;
+        for (let tries = 0; tries < 8; tries++) {
+          const candidate = Math.floor(Math.random() * q.length);
+          if (candidate !== idx && !q[candidate]?.isLive) {
+            nextIdx = candidate;
+            break;
+          }
+        }
+        if (nextIdx !== idx) {
+          const bounded = boundQueue(q, nextIdx);
+          setQueue(bounded.queue);
+          setQueueIndex(bounded.queueIndex);
+          await startTrackPlayback(bounded.queue[bounded.queueIndex]);
+          return;
+        }
+      }
+
+      // Find next non-live track in queue
+      for (let i = idx + 1; i < q.length; i++) {
+        if (q[i]?.isLive) continue;
+        const bounded = boundQueue(q, i);
+        setQueue(bounded.queue);
+        setQueueIndex(bounded.queueIndex);
+        await startTrackPlayback(bounded.queue[bounded.queueIndex]);
+        return;
+      }
+
+      // Repeat All wraps back to first non-live track
+      if (mode === 'all' && q.length > 0) {
+        const firstPlayable = q.findIndex((t) => !t.isLive);
+        if (firstPlayable >= 0) {
+          const bounded = boundQueue(q, firstPlayable);
+          setQueue(bounded.queue);
+          setQueueIndex(bounded.queueIndex);
+          await startTrackPlayback(bounded.queue[bounded.queueIndex]);
+          return;
+        }
+      }
+
+      // Autoplay via YouTube /youtubei/v1/next when at end of queue and repeat is off
+      if (mode === 'off') {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          pausedByOfflineRef.current = true;
+          setIsOffline(true);
+          setError('ออฟไลน์ — กำลังรอการเชื่อมต่อ...');
+          return;
+        }
+
+        setAutoplayLoading(true);
+        try {
+          const playedSet = new Set(playedHistoryRef.current);
+          const existingIds = new Set(q.map((t) => t.id));
+          let fresh: Track[] = [];
+
+          try {
+            const related = await getRelatedTracks(current.id);
+            fresh = related.filter(
+              (t) => !playedSet.has(t.id) && !existingIds.has(t.id) && !t.isLive
+            );
+          } catch {
+            fresh = [];
+          }
+
+          // Fallback to shuffled likedTracks + recentTracks so Autoplay never dries up
+          if (fresh.length === 0) {
+            const poolMap = new Map<string, Track>();
+            for (const t of [...likedTracksRef.current, ...recentTracksRef.current]) {
+              if (t.id !== current.id && !t.isLive && !poolMap.has(t.id)) {
+                poolMap.set(t.id, t);
+              }
+            }
+            const pool = Array.from(poolMap.values());
+            for (let i = pool.length - 1; i > 0; i--) {
+              const j = Math.floor(Math.random() * (i + 1));
+              [pool[i], pool[j]] = [pool[j], pool[i]];
+            }
+            fresh = pool.slice(0, 10);
+          }
+
+          if (fresh.length > 0) {
+            const merged = [...q, ...fresh];
+            const nextIdx = q.length;
+            const bounded = boundQueue(merged, nextIdx);
+            setQueue(bounded.queue);
+            setQueueIndex(bounded.queueIndex);
+            await startTrackPlayback(bounded.queue[bounded.queueIndex]);
+          }
+        } finally {
+          setAutoplayLoading(false);
+        }
+      }
+    },
+    [startTrackPlayback]
+  );
+
+  const handlePrev = useCallback(() => {
     const player = playerRef.current;
-    if (!player) return;
-    player.setVolume(isMuted ? 0 : volume).catch(() => {});
-  }, [volume, isMuted]);
+    const current = currentTrackRef.current;
+    const { currentTime } = playbackTimeStore.getSnapshot();
+    if (player && current && !current.isLive && currentTime > 3) {
+      player.seekTo(0).catch(() => {});
+      playbackTimeStore.setTime(0);
+      return;
+    }
+    const q = queueRef.current;
+    const idx = queueIndexRef.current;
+    if (idx > 0 && idx - 1 < q.length) {
+      const prevIdx = idx - 1;
+      setQueueIndex(prevIdx);
+      startTrackPlayback(q[prevIdx]);
+    } else if (repeatModeRef.current === 'all' && q.length > 0) {
+      const lastIdx = q.length - 1;
+      setQueueIndex(lastIdx);
+      startTrackPlayback(q[lastIdx]);
+    }
+  }, [startTrackPlayback]);
+
+  const handleTogglePlay = useCallback(() => {
+    const player = playerRef.current;
+    const current = currentTrackRef.current;
+    if (!player || !current) return;
+
+    consecutiveFailuresRef.current = 0;
+
+    // First Play after restoring a saved session: load stream and seek to saved timestamp
+    if (resumedNeedsLoadRef.current) {
+      startTrackPlayback(current, { resumeAt: resumePositionRef.current });
+      return;
+    }
+
+    if (isPlayingRef.current) {
+      player.pause().catch(() => {});
+    } else {
+      player.play().catch(() => {
+        startTrackPlayback(current, { resumeAt: playbackTimeStore.getSnapshot().currentTime });
+      });
+    }
+  }, [startTrackPlayback]);
+
+  const handlePlaybackError = useCallback(
+    (message: string) => {
+      setIsPlaying(false);
+      setLoadingTrackId(null);
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        pausedByOfflineRef.current = true;
+        setIsOffline(true);
+        setError('ออฟไลน์ — กำลังรอการเชื่อมต่อ...');
+        return;
+      }
+
+      const current = currentTrackRef.current;
+      const { currentTime } = playbackTimeStore.getSnapshot();
+
+      // Mid-track Auto-Recover (max 1 attempt per track)
+      if (
+        current &&
+        !current.isLive &&
+        currentTime > 2 &&
+        recoveredTrackIdRef.current !== current.id
+      ) {
+        recoveredTrackIdRef.current = current.id;
+        if (Capacitor.getPlatform() === 'android') {
+          invalidatePoToken();
+        }
+        showToast('สตรีมสะดุด — กำลังกู้คืนเพลงให้อัตโนมัติ...');
+        startTrackPlayback(current, { resumeAt: currentTime, isRecovery: true });
+        return;
+      }
+
+      // Auto-Skip with 3-consecutive-failures circuit breaker
+      consecutiveFailuresRef.current += 1;
+      if (consecutiveFailuresRef.current < MAX_CONSECUTIVE_FAILURES) {
+        setError(message);
+        showToast(
+          `ข้ามเพลงที่เล่นไม่ได้ (${consecutiveFailuresRef.current}/${MAX_CONSECUTIVE_FAILURES})...`
+        );
+        const genAtFailure = loadGenerationRef.current;
+        clearAutoSkipTimer();
+        autoSkipTimerRef.current = window.setTimeout(() => {
+          if (genAtFailure !== loadGenerationRef.current) return;
+          advanceTrack(false);
+        }, 1500);
+      } else {
+        setError(
+          `หยุดเล่นชั่วคราวหลังเกิดข้อผิดพลาดติดกัน ${MAX_CONSECUTIVE_FAILURES} ครั้ง: ${message}`
+        );
+      }
+    },
+    [advanceTrack, clearAutoSkipTimer, showToast, startTrackPlayback]
+  );
+
+  // Time tick handler: reset failure counter after 3s clean playback, update watchdog, and pre-resolve next track at 80%
+  const handleTimeTick = useCallback((time: number, dur: number) => {
+    if (time > lastProgressValueRef.current + 0.15) {
+      lastProgressValueRef.current = time;
+      lastProgressAtRef.current = Date.now();
+    }
+
+    if (time > 3 && consecutiveFailuresRef.current > 0) {
+      consecutiveFailuresRef.current = 0;
+    }
+
+    const current = currentTrackRef.current;
+    if (!current || current.isLive || repeatModeRef.current === 'one') return;
+
+    const effectiveDur = dur || current.duration || 0;
+    if (effectiveDur > 15 && (time / effectiveDur >= 0.8 || effectiveDur - time <= 20)) {
+      const q = queueRef.current;
+      const idx = queueIndexRef.current;
+      const nextTrack = idx >= 0 && idx + 1 < q.length ? q[idx + 1] : null;
+      if (nextTrack && !nextTrack.isLive && preResolvedIdRef.current !== nextTrack.id) {
+        preResolvedIdRef.current = nextTrack.id;
+        getAudioStream(nextTrack.id).catch(() => {});
+      }
+    }
+  }, []);
+
+  transportRef.current = {
+    onEnded: () => {
+      advanceTrack(true);
+    },
+    onNext: () => {
+      consecutiveFailuresRef.current = 0;
+      advanceTrack(false);
+    },
+    onPrev: () => {
+      consecutiveFailuresRef.current = 0;
+      handlePrev();
+    },
+    onTogglePlay: handleTogglePlay,
+    onPlaybackError: handlePlaybackError,
+    onTimeTick: handleTimeTick,
+  };
+
+  // Online / Offline gate listeners
+  useEffect(() => {
+    const onOffline = () => {
+      setIsOffline(true);
+      clearAutoSkipTimer();
+      if (isPlayingRef.current) {
+        pausedByOfflineRef.current = true;
+      }
+      setError('ออฟไลน์ — กำลังรอการเชื่อมต่อ...');
+    };
+
+    const onOnline = () => {
+      setIsOffline(false);
+      consecutiveFailuresRef.current = 0;
+      setError(null);
+      const current = currentTrackRef.current;
+      if (current && (pausedByOfflineRef.current || !isPlayingRef.current)) {
+        pausedByOfflineRef.current = false;
+        showToast('กลับมาออนไลน์แล้ว — กำลังเล่นต่อ...');
+        startTrackPlayback(current, {
+          resumeAt: playbackTimeStore.getSnapshot().currentTime,
+          isRecovery: true,
+        });
+      }
+    };
+
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [clearAutoSkipTimer, showToast, startTrackPlayback]);
+
+  // 15-Second Stall Watchdog (runs every 3s while playing non-live tracks)
+  useEffect(() => {
+    if (!isPlaying || currentTrack?.isLive) return;
+    lastProgressAtRef.current = Date.now();
+    lastProgressValueRef.current = playbackTimeStore.getSnapshot().currentTime;
+
+    const timer = window.setInterval(() => {
+      if (!isPlayingRef.current || currentTrackRef.current?.isLive) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+      const { currentTime } = playbackTimeStore.getSnapshot();
+      if (currentTime > lastProgressValueRef.current + 0.15) {
+        lastProgressValueRef.current = currentTime;
+        lastProgressAtRef.current = Date.now();
+        return;
+      }
+
+      if (Date.now() - lastProgressAtRef.current >= STALL_TIMEOUT_MS) {
+        lastProgressAtRef.current = Date.now();
+        handlePlaybackError('สตรีมค้างเกิน 15 วินาที');
+      }
+    }, 3000);
+
+    return () => window.clearInterval(timer);
+  }, [isPlaying, currentTrack, handlePlaybackError]);
+
+  // Safe Desktop Keyboard Shortcuts (ignored inside inputs/textareas/contenteditable)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable);
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setActiveTab('search');
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+
+      if (isEditable) return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        transportRef.current.onTogglePlay();
+      } else if (e.key === 'ArrowRight' && currentTrackRef.current && !currentTrackRef.current.isLive) {
+        e.preventDefault();
+        const { currentTime, duration } = playbackTimeStore.getSnapshot();
+        const next = Math.min(duration || currentTime + 5, currentTime + 5);
+        playbackTimeStore.setTime(next);
+        playerRef.current?.seekTo(next).catch(() => {});
+      } else if (e.key === 'ArrowLeft' && currentTrackRef.current && !currentTrackRef.current.isLive) {
+        e.preventDefault();
+        const { currentTime } = playbackTimeStore.getSnapshot();
+        const prev = Math.max(0, currentTime - 5);
+        playbackTimeStore.setTime(prev);
+        playerRef.current?.seekTo(prev).catch(() => {});
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   async function runSearch(searchTerm: string) {
     const trimmed = searchTerm.trim();
@@ -212,241 +779,118 @@ export default function App() {
     }
   }
 
-  async function startTrackPlayback(track: Track) {
-    const player = playerRef.current;
-    if (!player) return;
-
-    const generation = ++loadGenerationRef.current;
-    setError(null);
-    setLoadingTrackId(track.id);
-    setCurrentTrack(track);
-    setCurrentTime(0);
-    setDuration(track.isLive ? 0 : track.duration || 0);
-
-    try {
-      const stream = await getAudioStream(track.id);
-      if (generation !== loadGenerationRef.current) return;
-
-      await player.loadAndPlay(track, stream);
-      if (generation !== loadGenerationRef.current) return;
-
-      playedIdsRef.current.add(track.id);
-      setRecentTracks((prev) => {
-        const filtered = prev.filter((t) => t.id !== track.id);
-        return [track, ...filtered].slice(0, 20);
-      });
-    } catch (err) {
-      if (generation !== loadGenerationRef.current) return;
-      setIsPlaying(false);
-      setError(
-        `เล่นเพลง "${track.title}" ไม่ได้: ${
-          err instanceof Error ? err.message : 'Unknown error'
-        }`
-      );
-    } finally {
-      if (generation === loadGenerationRef.current) {
-        setLoadingTrackId(null);
-      }
-    }
-  }
-
-  async function playTrackFromList(track: Track, sourceList: Track[]) {
-    const player = playerRef.current;
-    if (!player) return;
-
-    // Toggle play/pause if clicking currently loaded track
-    if (currentTrack?.id === track.id && loadingTrackId === null) {
-      if (isPlaying) {
-        await player.pause().catch(() => {});
-      } else {
-        await player.play().catch(() => {});
-      }
-      return;
-    }
-
-    // Snapshot source list into decoupled queue
-    const snapshot = sourceList.length > 0 ? [...sourceList] : [track];
-    let idx = snapshot.findIndex((t) => t.id === track.id);
-    if (idx === -1) {
-      snapshot.unshift(track);
-      idx = 0;
-    }
-
-    setQueue(snapshot);
-    setQueueIndex(idx);
-    await startTrackPlayback(track);
-  }
-
-  async function playQueueItem(index: number) {
-    const q = queueRef.current;
-    if (index < 0 || index >= q.length) return;
-    setQueueIndex(index);
-    await startTrackPlayback(q[index]);
-  }
-
-  function handlePlayNext(track: Track) {
-    setQueue((prev) => {
-      if (prev.length === 0 || queueIndexRef.current < 0) {
-        return [track];
-      }
-      const next = [...prev];
-      const insertAt = Math.min(queueIndexRef.current + 1, next.length);
-      next.splice(insertAt, 0, track);
-      return next;
-    });
-    showToast(`เพิ่ม "${track.title}" เป็นเพลงถัดไป`);
-  }
-
-  function handleAddToQueue(track: Track) {
-    setQueue((prev) => [...prev, track]);
-    showToast(`เพิ่ม "${track.title}" ลงคิวแล้ว`);
-  }
-
-  function handleRemoveFromQueue(index: number) {
-    if (index === queueIndex) return;
-    setQueue((prev) => prev.filter((_, i) => i !== index));
-    if (index < queueIndex) {
-      setQueueIndex((idx) => Math.max(0, idx - 1));
-    }
-  }
-
-  async function advanceTrack(isAutoEnd: boolean) {
-    const q = queueRef.current;
-    const idx = queueIndexRef.current;
-    const current = currentTrackRef.current;
-    const mode = repeatModeRef.current;
-    const isShuffle = shuffleRef.current;
-
-    if (!current) return;
-
-    // Repeat One on natural track end
-    if (isAutoEnd && mode === 'one') {
+  const playTrackFromList = useCallback(
+    async (track: Track, sourceList: Track[]) => {
       const player = playerRef.current;
-      if (player) {
-        await player.seekTo(0).catch(() => {});
-        await player.play().catch(() => {});
-      }
-      return;
-    }
+      if (!player) return;
 
-    if (q.length === 0) return;
+      consecutiveFailuresRef.current = 0;
 
-    // Shuffle mode: pick another track in queue
-    if (isShuffle && q.length > 1) {
-      let nextIdx = idx;
-      for (let tries = 0; tries < 6 && nextIdx === idx; tries++) {
-        nextIdx = Math.floor(Math.random() * q.length);
-      }
-      setQueueIndex(nextIdx);
-      await startTrackPlayback(q[nextIdx]);
-      return;
-    }
-
-    // Normal next track in queue
-    if (idx >= 0 && idx + 1 < q.length) {
-      const nextIdx = idx + 1;
-      setQueueIndex(nextIdx);
-      await startTrackPlayback(q[nextIdx]);
-      return;
-    }
-
-    // Repeat All wraps back to start of queue
-    if (mode === 'all' && q.length > 0) {
-      setQueueIndex(0);
-      await startTrackPlayback(q[0]);
-      return;
-    }
-
-    // Autoplay via YouTube /youtubei/v1/next when at end of queue and repeat is off
-    if (mode === 'off') {
-      setAutoplayLoading(true);
-      try {
-        const related = await getRelatedTracks(current.id);
-        const existingIds = new Set(q.map((t) => t.id));
-        const fresh = related.filter(
-          (t) => !playedIdsRef.current.has(t.id) && !existingIds.has(t.id) && !t.isLive
-        );
-        if (fresh.length > 0) {
-          const nextIdx = q.length;
-          const updatedQueue = [...q, ...fresh];
-          setQueue(updatedQueue);
-          setQueueIndex(nextIdx);
-          await startTrackPlayback(fresh[0]);
+      if (currentTrackRef.current?.id === track.id && !resumedNeedsLoadRef.current) {
+        if (isPlayingRef.current) {
+          await player.pause().catch(() => {});
+        } else {
+          await player.play().catch(() => {});
         }
-      } catch {
-        // Silent fallback if related fetch fails
-      } finally {
-        setAutoplayLoading(false);
+        return;
       }
-    }
-  }
 
-  function handlePrev() {
+      const snapshot = sourceList.length > 0 ? [...sourceList] : [track];
+      let idx = snapshot.findIndex((t) => t.id === track.id);
+      if (idx === -1) {
+        snapshot.unshift(track);
+        idx = 0;
+      }
+
+      const bounded = boundQueue(snapshot, idx);
+      setQueue(bounded.queue);
+      setQueueIndex(bounded.queueIndex);
+      await startTrackPlayback(bounded.queue[bounded.queueIndex]);
+    },
+    [startTrackPlayback]
+  );
+
+  const playQueueItem = useCallback(
+    async (index: number) => {
+      const q = queueRef.current;
+      if (index < 0 || index >= q.length) return;
+      consecutiveFailuresRef.current = 0;
+      const bounded = boundQueue(q, index);
+      setQueue(bounded.queue);
+      setQueueIndex(bounded.queueIndex);
+      await startTrackPlayback(bounded.queue[bounded.queueIndex]);
+    },
+    [startTrackPlayback]
+  );
+
+  const handlePlayNext = useCallback(
+    (track: Track) => {
+      setQueue((prev) => {
+        if (prev.length === 0 || queueIndexRef.current < 0) {
+          return [track];
+        }
+        const next = [...prev];
+        const insertAt = Math.min(queueIndexRef.current + 1, next.length);
+        next.splice(insertAt, 0, track);
+        return boundQueue(next, queueIndexRef.current).queue;
+      });
+      showToast(`เพิ่ม "${track.title}" เป็นเพลงถัดไป`);
+    },
+    [showToast]
+  );
+
+  const handleAddToQueue = useCallback(
+    (track: Track) => {
+      setQueue((prev) => boundQueue([...prev, track], Math.max(0, queueIndexRef.current)).queue);
+      showToast(`เพิ่ม "${track.title}" ลงคิวแล้ว`);
+    },
+    [showToast]
+  );
+
+  const handleRemoveFromQueue = useCallback(
+    (index: number) => {
+      if (index === queueIndexRef.current) return;
+      setQueue((prev) => prev.filter((_, i) => i !== index));
+      if (index < queueIndexRef.current) {
+        setQueueIndex((idx) => Math.max(0, idx - 1));
+      }
+    },
+    []
+  );
+
+  const handleSeek = useCallback((value: number) => {
     const player = playerRef.current;
-    const current = currentTrackRef.current;
-    if (player && current && !current.isLive && currentTimeRef.current > 3) {
-      player.seekTo(0).catch(() => {});
-      setCurrentTime(0);
+    if (!player || currentTrackRef.current?.isLive) return;
+    playbackTimeStore.setTime(value);
+    lastProgressValueRef.current = value;
+    lastProgressAtRef.current = Date.now();
+    if (resumedNeedsLoadRef.current) {
+      resumePositionRef.current = value;
       return;
     }
-    const q = queueRef.current;
-    const idx = queueIndexRef.current;
-    if (idx > 0 && idx - 1 < q.length) {
-      const prevIdx = idx - 1;
-      setQueueIndex(prevIdx);
-      startTrackPlayback(q[prevIdx]);
-    } else if (repeatModeRef.current === 'all' && q.length > 0) {
-      const lastIdx = q.length - 1;
-      setQueueIndex(lastIdx);
-      startTrackPlayback(q[lastIdx]);
-    }
-  }
-
-  transportRef.current = {
-    onEnded: () => {
-      advanceTrack(true);
-    },
-    onNext: () => {
-      advanceTrack(false);
-    },
-    onPrev: handlePrev,
-  };
-
-  function handleTogglePlay() {
-    const player = playerRef.current;
-    if (!player || !currentTrack) return;
-    if (isPlaying) {
-      player.pause().catch(() => {});
-    } else {
-      player.play().catch(() => {});
-    }
-  }
-
-  function handleSeek(value: number) {
-    const player = playerRef.current;
-    if (!player || currentTrack?.isLive) return;
-    setCurrentTime(value);
     player.seekTo(value).catch(() => {});
-  }
+  }, []);
 
-  function cycleRepeatMode() {
+  const cycleRepeatMode = useCallback(() => {
     setRepeatMode((prev) => (prev === 'off' ? 'all' : prev === 'all' ? 'one' : 'off'));
-  }
+  }, []);
 
-  // Likes
-  function toggleLike(track: Track) {
-    const alreadyLiked = likedIdSet.has(track.id);
-    if (alreadyLiked) {
-      setLikedTracks((prev) => prev.filter((t) => t.id !== track.id));
-      showToast('ลบออกจากเพลงที่ถูกใจ');
-    } else {
-      setLikedTracks((prev) => [track, ...prev]);
-      showToast('เพิ่มในเพลงที่ถูกใจแล้ว');
-    }
-  }
+  const toggleLike = useCallback(
+    (track: Track) => {
+      setLikedTracks((prev) => {
+        const exists = prev.some((t) => t.id === track.id);
+        if (exists) {
+          showToast('ลบออกจากเพลงที่ถูกใจ');
+          return prev.filter((t) => t.id !== track.id);
+        }
+        showToast('เพิ่มในเพลงที่ถูกใจแล้ว');
+        return [track, ...prev];
+      });
+    },
+    [showToast]
+  );
 
-  // Playlists
-  function handleCreatePlaylist(e: React.FormEvent) {
+  const handleCreatePlaylist = (e: React.FormEvent) => {
     e.preventDefault();
     const name = newPlaylistName.trim();
     if (!name) return;
@@ -455,9 +899,9 @@ export default function App() {
     setNewPlaylistName('');
     setSelectedPlaylistId(pl.id);
     showToast(`สร้างเพลย์ลิสต์ "${pl.name}" แล้ว`);
-  }
+  };
 
-  function handleRenamePlaylist(playlistId: string) {
+  const handleRenamePlaylist = (playlistId: string) => {
     const trimmed = renameValue.trim();
     if (!trimmed) return;
     setPlaylists((prev) =>
@@ -466,17 +910,17 @@ export default function App() {
     setRenamingPlaylistId(null);
     setRenameValue('');
     showToast('เปลี่ยนชื่อเพลย์ลิสต์แล้ว');
-  }
+  };
 
-  function handleDeletePlaylist(playlistId: string) {
+  const handleDeletePlaylist = (playlistId: string) => {
     setPlaylists((prev) => prev.filter((p) => p.id !== playlistId));
     if (selectedPlaylistId === playlistId) {
       setSelectedPlaylistId(null);
     }
     showToast('ลบเพลย์ลิสต์แล้ว');
-  }
+  };
 
-  function handleAddTrackToPlaylist(playlistId: string, track: Track) {
+  const handleAddTrackToPlaylist = (playlistId: string, track: Track) => {
     let added = false;
     setPlaylists((prev) =>
       prev.map((p) => {
@@ -488,9 +932,9 @@ export default function App() {
     );
     setPlaylistPickerTrack(null);
     showToast(added ? 'เพิ่มเพลงเข้าเพลย์ลิสต์แล้ว' : 'เพลงนี้อยู่ในเพลย์ลิสต์แล้ว');
-  }
+  };
 
-  function handleRemoveTrackFromPlaylist(playlistId: string, trackId: string) {
+  const handleRemoveTrackFromPlaylist = useCallback((playlistId: string, trackId: string) => {
     setPlaylists((prev) =>
       prev.map((p) =>
         p.id === playlistId
@@ -498,11 +942,15 @@ export default function App() {
           : p
       )
     );
-  }
+  }, []);
 
-  const effectiveDuration = currentTrack?.isLive ? 0 : duration || currentTrack?.duration || 0;
-  const seekPercent =
-    effectiveDuration > 0 ? Math.min(100, (currentTime / effectiveDuration) * 100) : 0;
+  const handleManualRetry = useCallback(() => {
+    const current = currentTrackRef.current;
+    if (!current) return;
+    consecutiveFailuresRef.current = 0;
+    recoveredTrackIdRef.current = null;
+    startTrackPlayback(current, { resumeAt: playbackTimeStore.getSnapshot().currentTime });
+  }, [startTrackPlayback]);
 
   const canGoNext =
     Boolean(currentTrack) &&
@@ -511,109 +959,24 @@ export default function App() {
   function renderTrackList(tracks: Track[], options?: { playlistId?: string }) {
     return (
       <div className="track-list">
-        {tracks.map((track, idx) => {
-          const active = currentTrack?.id === track.id;
-          const loading = loadingTrackId === track.id;
-          const liked = likedIdSet.has(track.id);
-
-          return (
-            <div
-              key={`${track.id}-${idx}`}
-              className={`track-row ${active ? 'active' : ''}`}
-              role="button"
-              tabIndex={0}
-              onClick={() => playTrackFromList(track, tracks)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  playTrackFromList(track, tracks);
-                }
-              }}
-            >
-              <span className="track-index">
-                {loading ? (
-                  <Loader2 size={16} className="spin" />
-                ) : active && isPlaying ? (
-                  <Pause size={15} fill="currentColor" />
-                ) : active ? (
-                  <Play size={15} fill="currentColor" />
-                ) : (
-                  idx + 1
-                )}
-              </span>
-
-              <div className="track-thumb-wrap">
-                <img
-                  src={track.thumbnail}
-                  alt={track.title}
-                  className="track-thumb"
-                  loading="lazy"
-                />
-              </div>
-
-              <div className="track-info">
-                <div className="track-title-line">
-                  <span className="track-title">{track.title}</span>
-                  {track.isLive && (
-                    <span className="live-badge">
-                      <Radio size={11} /> LIVE
-                    </span>
-                  )}
-                </div>
-                <div className="track-artist">{track.artist}</div>
-              </div>
-
-              <div className="track-actions" onClick={(e) => e.stopPropagation()}>
-                <button
-                  type="button"
-                  className={`row-action-btn ${liked ? 'liked' : ''}`}
-                  title={liked ? 'เลิกถูกใจ' : 'ถูกใจ'}
-                  onClick={() => toggleLike(track)}
-                >
-                  <Heart size={16} fill={liked ? 'currentColor' : 'none'} />
-                </button>
-                <button
-                  type="button"
-                  className="row-action-btn"
-                  title="เล่นถัดไป (Play Next)"
-                  onClick={() => handlePlayNext(track)}
-                >
-                  <SkipForward size={15} />
-                </button>
-                <button
-                  type="button"
-                  className="row-action-btn"
-                  title="เพิ่มลงคิว"
-                  onClick={() => handleAddToQueue(track)}
-                >
-                  <ListPlus size={16} />
-                </button>
-                <button
-                  type="button"
-                  className="row-action-btn"
-                  title="เพิ่มลงเพลย์ลิสต์"
-                  onClick={() => setPlaylistPickerTrack(track)}
-                >
-                  <Plus size={16} />
-                </button>
-                {options?.playlistId && (
-                  <button
-                    type="button"
-                    className="row-action-btn danger"
-                    title="ลบออกจากเพลย์ลิสต์"
-                    onClick={() => handleRemoveTrackFromPlaylist(options.playlistId!, track.id)}
-                  >
-                    <Trash2 size={15} />
-                  </button>
-                )}
-              </div>
-
-              <span className={`track-duration ${track.isLive ? 'is-live' : ''}`}>
-                {track.isLive ? 'LIVE' : track.durationText}
-              </span>
-            </div>
-          );
-        })}
+        {tracks.map((track, idx) => (
+          <TrackRow
+            key={`${track.id}-${idx}`}
+            track={track}
+            index={idx}
+            active={currentTrack?.id === track.id}
+            isPlaying={isPlaying}
+            loading={loadingTrackId === track.id}
+            liked={likedIdSet.has(track.id)}
+            playlistId={options?.playlistId}
+            onPlay={(t) => playTrackFromList(t, tracks)}
+            onToggleLike={toggleLike}
+            onPlayNext={handlePlayNext}
+            onAddToQueue={handleAddToQueue}
+            onOpenPlaylistPicker={setPlaylistPickerTrack}
+            onRemoveFromPlaylist={handleRemoveTrackFromPlaylist}
+          />
+        ))}
       </div>
     );
   }
@@ -701,9 +1064,10 @@ export default function App() {
           >
             <Search size={18} className="search-icon" />
             <input
+              ref={searchInputRef}
               type="text"
               className="search-input"
-              placeholder="ค้นหาเพลง, ศิลปิน จาก YouTube..."
+              placeholder="ค้นหาเพลง, ศิลปิน จาก YouTube... (Ctrl+K)"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -724,17 +1088,36 @@ export default function App() {
         </header>
 
         <div className="content-scroll">
-          {error && (
+          {isOffline && (
+            <div className="status-banner offline-banner">
+              <span className="banner-inline">
+                <WifiOff size={16} /> ออฟไลน์ — กำลังรอการเชื่อมต่อ...
+              </span>
+            </div>
+          )}
+
+          {error && !isOffline && (
             <div className="status-banner">
               <span>{error}</span>
-              <button
-                type="button"
-                className="banner-close"
-                onClick={() => setError(null)}
-                aria-label="ปิดข้อความแจ้งเตือน"
-              >
-                <X size={15} />
-              </button>
+              <div className="banner-actions">
+                {currentTrack && (
+                  <button
+                    type="button"
+                    className="banner-retry-btn"
+                    onClick={handleManualRetry}
+                  >
+                    <RotateCw size={13} /> ลองใหม่
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="banner-close"
+                  onClick={() => setError(null)}
+                  aria-label="ปิดข้อความแจ้งเตือน"
+                >
+                  <X size={15} />
+                </button>
+              </div>
             </div>
           )}
 
@@ -915,7 +1298,7 @@ export default function App() {
         </div>
       </main>
 
-      {/* Bottom Player Bar (Desktop Full / Mobile Mini Player) */}
+      {/* Bottom Player Bar */}
       <footer className="player-bar">
         <div
           className="now-playing"
@@ -1003,7 +1386,10 @@ export default function App() {
             <button
               type="button"
               className="icon-btn"
-              onClick={() => advanceTrack(false)}
+              onClick={() => {
+                consecutiveFailuresRef.current = 0;
+                advanceTrack(false);
+              }}
               disabled={!canGoNext || autoplayLoading}
               aria-label="เพลงถัดไป"
             >
@@ -1020,32 +1406,37 @@ export default function App() {
             </button>
           </div>
 
-          <div className="seek-row desktop-only">
-            <span className="time-label">
-              {currentTrack?.isLive ? 'LIVE' : formatDuration(currentTime)}
-            </span>
-            <input
-              type="range"
-              className="range-slider"
-              min={0}
-              max={effectiveDuration || 100}
-              step={0.5}
-              value={currentTrack?.isLive ? 100 : Math.min(currentTime, effectiveDuration || 100)}
-              disabled={!currentTrack || Boolean(currentTrack.isLive)}
-              onChange={(e) => handleSeek(Number(e.target.value))}
-              style={{
-                background: currentTrack?.isLive
-                  ? '#f15e6c'
-                  : `linear-gradient(to right, #1db954 ${seekPercent}%, #4d4d4d ${seekPercent}%)`,
-              }}
-            />
-            <span className="time-label">
-              {currentTrack?.isLive ? 'LIVE' : formatDuration(effectiveDuration)}
-            </span>
-          </div>
+          <SeekBar
+            disabled={!currentTrack}
+            isLive={Boolean(currentTrack?.isLive)}
+            fallbackDuration={currentTrack?.duration || 0}
+            variant="bar"
+            onSeek={handleSeek}
+          />
         </div>
 
         <div className="volume-controls">
+          {supportsLoudness && (
+            <button
+              type="button"
+              className={`icon-btn ${loudnessLeveling ? 'active-mode' : ''}`}
+              onClick={() => {
+                setLoudnessLeveling((v) => {
+                  const next = !v;
+                  showToast(
+                    next
+                      ? 'เปิดปรับความดังอัตโนมัติ (Loudness Leveling)'
+                      : 'ปิดปรับความดังอัตโนมัติ'
+                  );
+                  return next;
+                });
+              }}
+              aria-label="ปรับความดังอัตโนมัติ"
+              title="ปรับความดังเสียงให้สม่ำเสมอ (Loudness Leveling)"
+            >
+              <AudioLines size={17} />
+            </button>
+          )}
           <button
             type="button"
             className={`icon-btn ${queueDrawerOpen ? 'active-mode' : ''}`}
@@ -1218,27 +1609,13 @@ export default function App() {
               </button>
             </div>
 
-            <div className="fs-seek">
-              <input
-                type="range"
-                className="range-slider"
-                min={0}
-                max={effectiveDuration || 100}
-                step={0.5}
-                value={currentTrack.isLive ? 100 : Math.min(currentTime, effectiveDuration || 100)}
-                disabled={Boolean(currentTrack.isLive)}
-                onChange={(e) => handleSeek(Number(e.target.value))}
-                style={{
-                  background: currentTrack.isLive
-                    ? '#f15e6c'
-                    : `linear-gradient(to right, #1db954 ${seekPercent}%, #4d4d4d ${seekPercent}%)`,
-                }}
-              />
-              <div className="fs-time-row">
-                <span>{currentTrack.isLive ? 'LIVE' : formatDuration(currentTime)}</span>
-                <span>{currentTrack.isLive ? 'LIVE' : formatDuration(effectiveDuration)}</span>
-              </div>
-            </div>
+            <SeekBar
+              disabled={false}
+              isLive={Boolean(currentTrack.isLive)}
+              fallbackDuration={currentTrack.duration || 0}
+              variant="fullscreen"
+              onSeek={handleSeek}
+            />
 
             <div className="fs-controls">
               <button
@@ -1275,7 +1652,10 @@ export default function App() {
               <button
                 type="button"
                 className="icon-btn"
-                onClick={() => advanceTrack(false)}
+                onClick={() => {
+                  consecutiveFailuresRef.current = 0;
+                  advanceTrack(false);
+                }}
                 disabled={!canGoNext || autoplayLoading}
                 aria-label="เพลงถัดไป"
               >
