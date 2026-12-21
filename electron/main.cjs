@@ -1,7 +1,6 @@
 const { app, BrowserWindow, ipcMain } = require('electron');
 const path = require('path');
 const http = require('http');
-const { Readable } = require('stream');
 
 const INNERTUBE_API_BASE = 'https://www.youtube.com/youtubei/v1';
 
@@ -66,10 +65,33 @@ const STREAM_CLIENTS = [
   },
 ];
 
-// Simple in-memory stream URL cache (valid ~30 min)
+// Bounded in-memory stream URL cache (max 100 entries, TTL 30 min)
+const MAX_STREAM_CACHE = 100;
 const streamCache = new Map();
 let proxyPort = 0;
 let proxyServer = null;
+
+function pruneStreamCache() {
+  const now = Date.now();
+  for (const [key, entry] of streamCache.entries()) {
+    if (!entry || entry.expiresAt <= now) {
+      streamCache.delete(key);
+    }
+  }
+  while (streamCache.size >= MAX_STREAM_CACHE) {
+    const oldestKey = streamCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    streamCache.delete(oldestKey);
+  }
+}
+
+function evictStreamCache(videoId) {
+  for (const key of Array.from(streamCache.keys())) {
+    if (key === videoId || key.startsWith(`${videoId}:`)) {
+      streamCache.delete(key);
+    }
+  }
+}
 
 function extractText(obj) {
   if (!obj) return '';
@@ -85,6 +107,54 @@ function parseDurationText(text) {
   if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
   if (parts.length === 2) return parts[0] * 60 + parts[1];
   return parts[0] || 0;
+}
+
+function detectIsLive(video) {
+  const badges = video?.badges || [];
+  for (const b of badges) {
+    const style = b?.metadataBadgeRenderer?.style || '';
+    const label = (b?.metadataBadgeRenderer?.label || '').toUpperCase();
+    if (style === 'BADGE_STYLE_TYPE_LIVE_NOW' || label === 'LIVE') {
+      return true;
+    }
+  }
+  const overlays = video?.thumbnailOverlays || [];
+  for (const ov of overlays) {
+    const style = ov?.thumbnailOverlayTimeStatusRenderer?.style || '';
+    if (style === 'LIVE') return true;
+  }
+  const viewText = extractText(video?.viewCountText).toLowerCase();
+  if (!extractText(video?.lengthText) && (viewText.includes('watching') || viewText.includes('live') || viewText.includes('กำลังดู'))) {
+    return true;
+  }
+  return false;
+}
+
+function parseVideoRenderer(video) {
+  if (!video || !video.videoId) return null;
+
+  const durationText = extractText(video.lengthText);
+  const isLive = detectIsLive(video);
+  if (!durationText && !isLive) return null;
+
+  const thumbs = video.thumbnail?.thumbnails || [];
+  const thumbnail =
+    thumbs[thumbs.length - 1]?.url ||
+    `https://i.ytimg.com/vi/${video.videoId}/hqdefault.jpg`;
+
+  return {
+    id: video.videoId,
+    title: extractText(video.title) || 'Untitled',
+    artist:
+      extractText(video.ownerText) ||
+      extractText(video.shortBylineText) ||
+      extractText(video.longBylineText) ||
+      'Unknown Artist',
+    thumbnail,
+    duration: isLive ? 0 : parseDurationText(durationText),
+    durationText: isLive ? 'LIVE' : durationText,
+    isLive,
+  };
 }
 
 async function searchYouTube(query) {
@@ -114,36 +184,94 @@ async function searchYouTube(query) {
   for (const section of sections) {
     const items = section?.itemSectionRenderer?.contents || [];
     for (const item of items) {
-      const video = item?.videoRenderer;
-      if (!video || !video.videoId) continue;
-
-      const durationText = extractText(video.lengthText);
-      if (!durationText) continue;
-
-      const thumbs = video.thumbnail?.thumbnails || [];
-      const thumbnail =
-        thumbs[thumbs.length - 1]?.url ||
-        `https://i.ytimg.com/vi/${video.videoId}/hqdefault.jpg`;
-
-      tracks.push({
-        id: video.videoId,
-        title: extractText(video.title) || 'Untitled',
-        artist:
-          extractText(video.ownerText) ||
-          extractText(video.longBylineText) ||
-          'Unknown Artist',
-        thumbnail,
-        duration: parseDurationText(durationText),
-        durationText,
-      });
+      const track = parseVideoRenderer(item?.videoRenderer);
+      if (track) tracks.push(track);
     }
   }
 
   return tracks;
 }
 
-async function resolveAudioStream(videoId) {
-  const cached = streamCache.get(videoId);
+async function getRelatedTracks(videoId) {
+  const res = await fetch(`${INNERTUBE_API_BASE}/next?prettyPrint=false`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+    },
+    body: JSON.stringify({
+      context: { client: WEB_CLIENT },
+      videoId,
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`YouTube related failed (HTTP ${res.status})`);
+  }
+
+  const data = await res.json();
+  const tracks = [];
+  const seen = new Set([videoId]);
+
+  const secondary =
+    data?.contents?.twoColumnWatchNextResults?.secondaryResults
+      ?.secondaryResults?.results || [];
+
+  for (const item of secondary) {
+    const compact = item?.compactVideoRenderer;
+    if (compact) {
+      const track = parseVideoRenderer(compact);
+      if (track && !track.isLive && !seen.has(track.id)) {
+        seen.add(track.id);
+        tracks.push(track);
+      }
+      continue;
+    }
+
+    // Newer Innertube lockupViewModel fallback
+    const lockup = item?.lockupViewModel;
+    const lockupId = lockup?.contentId;
+    if (lockup && lockupId && !seen.has(lockupId)) {
+      const title = lockup?.metadata?.lockupMetadataViewModel?.title?.content || '';
+      const rows =
+        lockup?.metadata?.lockupMetadataViewModel?.metadata
+          ?.contentMetadataViewModel?.metadataRows || [];
+      const artist = rows[0]?.metadataParts?.[0]?.text?.content || 'Unknown Artist';
+      const overlays = lockup?.contentImage?.thumbnailViewModel?.overlays || [];
+      let durationText = '';
+      for (const ov of overlays) {
+        const badges = ov?.thumbnailBottomOverlayViewModel?.badges || [];
+        for (const b of badges) {
+          const text = b?.thumbnailBadgeViewModel?.text;
+          if (text && /^\d+:\d+/.test(text)) {
+            durationText = text;
+          }
+        }
+      }
+      if (title && durationText) {
+        seen.add(lockupId);
+        tracks.push({
+          id: lockupId,
+          title,
+          artist,
+          thumbnail: `https://i.ytimg.com/vi/${lockupId}/hqdefault.jpg`,
+          duration: parseDurationText(durationText),
+          durationText,
+          isLive: false,
+        });
+      }
+    }
+  }
+
+  return tracks.slice(0, 15);
+}
+
+async function resolveAudioStream(videoId, options = {}) {
+  pruneStreamCache();
+  const { poToken, visitorData } = options || {};
+  const cacheKey = `${videoId}:${poToken || ''}:${visitorData || ''}`;
+  const cached = streamCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached;
   }
@@ -152,18 +280,29 @@ async function resolveAudioStream(videoId) {
 
   for (const client of STREAM_CLIENTS) {
     try {
+      const clientContext = {
+        ...client.context,
+        client: {
+          ...client.context.client,
+          ...(visitorData ? { visitorData } : {}),
+        },
+      };
+
+      const body = {
+        videoId,
+        context: clientContext,
+        contentCheckOk: true,
+        racyCheckOk: true,
+        ...(poToken ? { serviceIntegrityDimensions: { poToken } } : {}),
+      };
+
       const res = await fetch(`${INNERTUBE_API_BASE}/player?prettyPrint=false`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'User-Agent': client.userAgent,
         },
-        body: JSON.stringify({
-          videoId,
-          context: client.context,
-          contentCheckOk: true,
-          racyCheckOk: true,
-        }),
+        body: JSON.stringify(body),
       });
 
       if (!res.ok) {
@@ -185,14 +324,21 @@ async function resolveAudioStream(videoId) {
 
       if (audioFormats.length > 0) {
         const best = audioFormats[0];
+        let finalUrl = best.url;
+        if (poToken && !finalUrl.includes('pot=')) {
+          finalUrl += `&pot=${encodeURIComponent(poToken)}`;
+        }
         const entry = {
-          url: best.url,
+          url: finalUrl,
           mimeType: best.mimeType,
           userAgent: client.userAgent,
           contentLength: Number(best.contentLength || 0),
           duration: Number(data?.videoDetails?.lengthSeconds || 0),
           expiresAt: Date.now() + 30 * 60 * 1000,
         };
+        pruneStreamCache();
+        streamCache.set(cacheKey, entry);
+        // Also store under bare videoId so proxy lookup finds the latest resolved entry
         streamCache.set(videoId, entry);
         return entry;
       }
@@ -236,6 +382,13 @@ function startAudioProxy() {
             headers: { 'User-Agent': stream.userAgent, Range: 'bytes=0-1023' },
             signal: abortController.signal,
           });
+          if (probe.status === 403 || probe.status === 410) {
+            evictStreamCache(videoId);
+            await probe.body?.cancel().catch(() => {});
+            res.writeHead(probe.status);
+            res.end(`Upstream HTTP ${probe.status}`);
+            return;
+          }
           const cr = probe.headers.get('content-range');
           const match = cr && cr.match(/\/(\d+)$/);
           if (match) {
@@ -298,6 +451,11 @@ function startAudioProxy() {
             signal: abortController.signal,
           });
 
+          if (upstream.status === 403 || upstream.status === 410) {
+            evictStreamCache(videoId);
+            throw new Error(`Upstream HTTP ${upstream.status}`);
+          }
+
           if (!upstream.ok && upstream.status !== 206) {
             throw new Error(`Upstream HTTP ${upstream.status}`);
           }
@@ -308,7 +466,15 @@ function startAudioProxy() {
               const { done, value } = await reader.read();
               if (done) break;
               if (!res.write(Buffer.from(value))) {
-                await new Promise((r) => res.once('drain', r));
+                await new Promise((r) => {
+                  const onDone = () => {
+                    res.removeListener('drain', onDone);
+                    req.removeListener('close', onDone);
+                    r();
+                  };
+                  res.once('drain', onDone);
+                  req.once('close', onDone);
+                });
               }
             }
           }
@@ -363,13 +529,18 @@ app.whenReady().then(async () => {
     return searchYouTube(query);
   });
 
-  ipcMain.handle('yt:stream', async (_event, videoId) => {
-    const stream = await resolveAudioStream(videoId);
+  ipcMain.handle('yt:stream', async (_event, videoId, options) => {
+    const stream = await resolveAudioStream(videoId, options);
     return {
       url: `http://127.0.0.1:${proxyPort}/stream/${encodeURIComponent(videoId)}`,
       mimeType: stream.mimeType,
       duration: stream.duration,
+      contentLength: stream.contentLength,
     };
+  });
+
+  ipcMain.handle('yt:related', async (_event, videoId) => {
+    return getRelatedTracks(videoId);
   });
 
   createWindow();

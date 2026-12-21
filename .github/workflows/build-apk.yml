@@ -28,11 +28,48 @@ jobs:
           npm run build
           npx cap sync android
 
-      - name: Build Debug APK
+      - name: Check signing secrets
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Decode release keystore
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > android/release-keystore.jks
+
+      - name: Build Signed Release APK
+        if: steps.signing.outputs.signed == 'true'
+        working-directory: android
+        env:
+          KAO_KEYSTORE_PATH: ${{ github.workspace }}/android/release-keystore.jks
+          KAO_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KAO_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KAO_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease
+
+      - name: Build Debug APK (fallback when keystore secrets are not set)
+        if: steps.signing.outputs.signed != 'true'
         working-directory: android
         run: ./gradlew assembleDebug
 
-      - name: Upload APK artifact
+      - name: Upload Release APK artifact
+        if: steps.signing.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kao-stream-release-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
+
+      - name: Upload Debug APK artifact
+        if: steps.signing.outputs.signed != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: kao-stream-debug-apk

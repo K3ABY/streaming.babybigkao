@@ -1,8 +1,11 @@
 node_modules/
 dist/
+release/
+ios/
 android/.gradle/
 android/app/build/
 android/build/
 android/local.properties
+android/release-keystore.jks
 *.log
 .DS_Store

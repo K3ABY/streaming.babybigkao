@@ -1,5 +1,5 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
-import type { StreamResult, Track } from '../types';
+import type { StreamOptions, StreamResult, Track } from '../types';
 
 const INNERTUBE_API_BASE = 'https://www.youtube.com/youtubei/v1';
 
@@ -93,6 +93,58 @@ function extractText(obj: any): string {
   return '';
 }
 
+function detectIsLive(video: any): boolean {
+  const badges = video?.badges ?? [];
+  for (const b of badges) {
+    const style = b?.metadataBadgeRenderer?.style ?? '';
+    const label = String(b?.metadataBadgeRenderer?.label ?? '').toUpperCase();
+    if (style === 'BADGE_STYLE_TYPE_LIVE_NOW' || label === 'LIVE') {
+      return true;
+    }
+  }
+  const overlays = video?.thumbnailOverlays ?? [];
+  for (const ov of overlays) {
+    if (ov?.thumbnailOverlayTimeStatusRenderer?.style === 'LIVE') {
+      return true;
+    }
+  }
+  const viewText = extractText(video?.viewCountText).toLowerCase();
+  if (
+    !extractText(video?.lengthText) &&
+    (viewText.includes('watching') || viewText.includes('live') || viewText.includes('กำลังดู'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function parseVideoRenderer(video: any): Track | null {
+  if (!video || !video.videoId) return null;
+
+  const durationText = extractText(video.lengthText);
+  const isLive = detectIsLive(video);
+  if (!durationText && !isLive) return null;
+
+  const thumbs = video.thumbnail?.thumbnails ?? [];
+  const thumbnail =
+    thumbs[thumbs.length - 1]?.url ||
+    `https://i.ytimg.com/vi/${video.videoId}/hqdefault.jpg`;
+
+  return {
+    id: video.videoId,
+    title: extractText(video.title) || 'Untitled',
+    artist:
+      extractText(video.ownerText) ||
+      extractText(video.shortBylineText) ||
+      extractText(video.longBylineText) ||
+      'Unknown Artist',
+    thumbnail,
+    duration: isLive ? 0 : parseDurationText(durationText),
+    durationText: isLive ? 'LIVE' : durationText,
+    isLive,
+  };
+}
+
 function parseSearchResults(data: any): Track[] {
   const tracks: Track[] = [];
   const sections =
@@ -102,33 +154,67 @@ function parseSearchResults(data: any): Track[] {
   for (const section of sections) {
     const items = section?.itemSectionRenderer?.contents ?? [];
     for (const item of items) {
-      const video = item?.videoRenderer;
-      if (!video || !video.videoId) continue;
-
-      const durationText = extractText(video.lengthText);
-      const duration = parseDurationText(durationText);
-      // Skip live streams without duration
-      if (!durationText) continue;
-
-      const thumbs = video.thumbnail?.thumbnails ?? [];
-      const thumbnail =
-        thumbs[thumbs.length - 1]?.url ||
-        `https://i.ytimg.com/vi/${video.videoId}/hqdefault.jpg`;
-
-      tracks.push({
-        id: video.videoId,
-        title: extractText(video.title) || 'Untitled',
-        artist:
-          extractText(video.ownerText) ||
-          extractText(video.longBylineText) ||
-          'Unknown Artist',
-        thumbnail,
-        duration,
-        durationText,
-      });
+      const track = parseVideoRenderer(item?.videoRenderer);
+      if (track) tracks.push(track);
     }
   }
   return tracks;
+}
+
+function parseRelatedResults(data: any, currentVideoId: string): Track[] {
+  const tracks: Track[] = [];
+  const seen = new Set<string>([currentVideoId]);
+
+  const secondary =
+    data?.contents?.twoColumnWatchNextResults?.secondaryResults
+      ?.secondaryResults?.results ?? [];
+
+  for (const item of secondary) {
+    const compact = item?.compactVideoRenderer;
+    if (compact) {
+      const track = parseVideoRenderer(compact);
+      if (track && !track.isLive && !seen.has(track.id)) {
+        seen.add(track.id);
+        tracks.push(track);
+      }
+      continue;
+    }
+
+    const lockup = item?.lockupViewModel;
+    const lockupId = lockup?.contentId;
+    if (lockup && lockupId && !seen.has(lockupId)) {
+      const title = lockup?.metadata?.lockupMetadataViewModel?.title?.content || '';
+      const rows =
+        lockup?.metadata?.lockupMetadataViewModel?.metadata
+          ?.contentMetadataViewModel?.metadataRows ?? [];
+      const artist = rows[0]?.metadataParts?.[0]?.text?.content || 'Unknown Artist';
+      const overlays = lockup?.contentImage?.thumbnailViewModel?.overlays ?? [];
+      let durationText = '';
+      for (const ov of overlays) {
+        const badges = ov?.thumbnailBottomOverlayViewModel?.badges ?? [];
+        for (const b of badges) {
+          const text = b?.thumbnailBadgeViewModel?.text;
+          if (text && /^\d+:\d+/.test(text)) {
+            durationText = text;
+          }
+        }
+      }
+      if (title && durationText) {
+        seen.add(lockupId);
+        tracks.push({
+          id: lockupId,
+          title,
+          artist,
+          thumbnail: `https://i.ytimg.com/vi/${lockupId}/hqdefault.jpg`,
+          duration: parseDurationText(durationText),
+          durationText,
+          isLive: false,
+        });
+      }
+    }
+  }
+
+  return tracks.slice(0, 15);
 }
 
 async function searchViaCapacitor(query: string): Promise<Track[]> {
@@ -152,11 +238,45 @@ async function searchViaCapacitor(query: string): Promise<Track[]> {
   return parseSearchResults(res.data);
 }
 
-async function getStreamViaCapacitor(videoId: string): Promise<StreamResult> {
+async function getRelatedViaCapacitor(videoId: string): Promise<Track[]> {
+  const res = await CapacitorHttp.post({
+    url: `${INNERTUBE_API_BASE}/next?prettyPrint=false`,
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+    },
+    data: {
+      context: { client: WEB_CLIENT },
+      videoId,
+    },
+  });
+
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`YouTube related failed (HTTP ${res.status})`);
+  }
+
+  return parseRelatedResults(res.data, videoId);
+}
+
+async function getStreamViaCapacitor(
+  videoId: string,
+  options?: StreamOptions
+): Promise<StreamResult> {
   let lastError = 'ไม่สามารถดึงสตรีมเสียงได้';
+  const poToken = options?.poToken;
+  const visitorData = options?.visitorData;
 
   for (const client of STREAM_CLIENTS) {
     try {
+      const clientContext = {
+        ...client.context,
+        client: {
+          ...client.context.client,
+          ...(visitorData ? { visitorData } : {}),
+        },
+      };
+
       const res = await CapacitorHttp.post({
         url: `${INNERTUBE_API_BASE}/player?prettyPrint=false`,
         headers: {
@@ -165,9 +285,10 @@ async function getStreamViaCapacitor(videoId: string): Promise<StreamResult> {
         },
         data: {
           videoId,
-          context: client.context,
+          context: clientContext,
           contentCheckOk: true,
           racyCheckOk: true,
+          ...(poToken ? { serviceIntegrityDimensions: { poToken } } : {}),
         },
       });
 
@@ -189,10 +310,16 @@ async function getStreamViaCapacitor(videoId: string): Promise<StreamResult> {
 
       if (audioFormats.length > 0) {
         const best = audioFormats[0];
+        let finalUrl: string = best.url;
+        if (poToken && !finalUrl.includes('pot=')) {
+          finalUrl += `&pot=${encodeURIComponent(poToken)}`;
+        }
         return {
-          url: best.url,
+          url: finalUrl,
           mimeType: best.mimeType,
           duration: Number(res.data?.videoDetails?.lengthSeconds || 0),
+          userAgent: client.userAgent,
+          contentLength: Number(best.contentLength || 0),
         };
       }
 
@@ -222,16 +349,31 @@ export async function searchYouTube(query: string): Promise<Track[]> {
   );
 }
 
-export async function getAudioStream(videoId: string): Promise<StreamResult> {
+export async function getAudioStream(
+  videoId: string,
+  options?: StreamOptions
+): Promise<StreamResult> {
   if (window.kaoBridge) {
-    return window.kaoBridge.getStreamUrl(videoId);
+    return window.kaoBridge.getStreamUrl(videoId, options);
   }
 
   if (Capacitor.isNativePlatform()) {
-    return getStreamViaCapacitor(videoId);
+    return getStreamViaCapacitor(videoId, options);
   }
 
   throw new Error(
     'กรุณาเปิดผ่าน Desktop App (npm run electron:dev) หรือ Android APK เพื่อเล่นเสียง'
   );
+}
+
+export async function getRelatedTracks(videoId: string): Promise<Track[]> {
+  if (window.kaoBridge) {
+    return window.kaoBridge.getRelated(videoId);
+  }
+
+  if (Capacitor.isNativePlatform()) {
+    return getRelatedViaCapacitor(videoId);
+  }
+
+  return [];
 }
