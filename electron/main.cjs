@@ -1,8 +1,14 @@
 const { app, BrowserWindow, ipcMain } = require('electron');
 const path = require('path');
 const http = require('http');
+const poTokenManager = require('./poToken.cjs');
 
 const INNERTUBE_API_BASE = 'https://www.youtube.com/youtubei/v1';
+
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+const MWEB_UA =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36';
 
 const WEB_CLIENT = {
   clientName: 'WEB',
@@ -12,23 +18,6 @@ const WEB_CLIENT = {
 };
 
 const STREAM_CLIENTS = [
-  {
-    name: 'IOS',
-    userAgent:
-      'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
-    context: {
-      client: {
-        clientName: 'IOS',
-        clientVersion: '20.10.4',
-        deviceMake: 'Apple',
-        deviceModel: 'iPhone16,2',
-        osName: 'iPhone',
-        osVersion: '18.3.2.22D82',
-        hl: 'en',
-        gl: 'US',
-      },
-    },
-  },
   {
     name: 'ANDROID_VR',
     userAgent:
@@ -63,6 +52,23 @@ const STREAM_CLIENTS = [
       },
     },
   },
+  {
+    name: 'IOS',
+    userAgent:
+      'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    context: {
+      client: {
+        clientName: 'IOS',
+        clientVersion: '20.10.4',
+        deviceMake: 'Apple',
+        deviceModel: 'iPhone16,2',
+        osName: 'iPhone',
+        osVersion: '18.3.2.22D82',
+        hl: 'en',
+        gl: 'US',
+      },
+    },
+  },
 ];
 
 // Bounded in-memory stream URL cache (max 100 entries, TTL 30 min)
@@ -70,6 +76,137 @@ const MAX_STREAM_CACHE = 100;
 const streamCache = new Map();
 let proxyPort = 0;
 let proxyServer = null;
+
+// youtubei.js WebPO-paired session cache
+let ytClient = null;
+let ytClientKey = '';
+let ytShimInstalled = false;
+
+function resetYoutubeJsClient() {
+  ytClient = null;
+  ytClientKey = '';
+}
+
+async function getYoutubeJsClient(visitorData, sessionPoToken) {
+  const key = `${visitorData || ''}:${sessionPoToken || ''}`;
+  if (ytClient && ytClientKey === key) {
+    return ytClient;
+  }
+
+  const ytjs = await import('youtubei.js');
+  const { Innertube, Platform } = ytjs;
+
+  if (!ytShimInstalled && Platform?.shim) {
+    Platform.shim.eval = async (data, env) => {
+      const output = typeof data === 'string' ? data : data?.output || '';
+      if (!env || /\breturn\b/.test(output.slice(-200))) {
+        return new Function(output)();
+      }
+      const properties = [];
+      if (env.n) {
+        properties.push(`n: exportedVars.nFunction(${JSON.stringify(env.n)})`);
+      }
+      if (env.sig) {
+        properties.push(`sig: exportedVars.sigFunction(${JSON.stringify(env.sig)})`);
+      }
+      const code = `${output}\nreturn { ${properties.join(', ')} }`;
+      return new Function(code)();
+    };
+    ytShimInstalled = true;
+  }
+
+  ytClient = await Innertube.create({
+    visitor_data: visitorData || undefined,
+    po_token: sessionPoToken || undefined,
+    retrieve_player: true,
+    generate_session_locally: false,
+  });
+  ytClientKey = key;
+  return ytClient;
+}
+
+async function resolveViaYoutubeJs(videoId, tokens) {
+  const { visitorData, poToken, sessionPoToken } = tokens || {};
+  const yt = await getYoutubeJsClient(visitorData, sessionPoToken || poToken);
+  const clients = [
+    { name: 'TV_EMBEDDED', userAgent: BROWSER_UA, useWebPo: true },
+    { name: 'WEB_EMBEDDED', userAgent: BROWSER_UA, useWebPo: true },
+    { name: 'TV', userAgent: BROWSER_UA, useWebPo: true },
+    {
+      name: 'ANDROID_VR',
+      userAgent:
+        'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+      useWebPo: false,
+    },
+  ];
+
+  let lastErr = 'youtubei.js: no audio format';
+
+  for (const cfg of clients) {
+    try {
+      const info = await yt.getBasicInfo(videoId, {
+        client: cfg.name,
+        ...(cfg.useWebPo && (sessionPoToken || poToken)
+          ? { po_token: sessionPoToken || poToken }
+          : {}),
+      });
+
+      const adaptive = info?.streaming_data?.adaptive_formats || [];
+      const audioFormats = adaptive
+        .filter((f) => typeof f.mime_type === 'string' && f.mime_type.startsWith('audio/'))
+        .sort((a, b) => {
+          const aWebm = a.mime_type.includes('audio/webm') ? 1 : 0;
+          const bWebm = b.mime_type.includes('audio/webm') ? 1 : 0;
+          if (aWebm !== bWebm) return bWebm - aWebm;
+          return (b.bitrate || 0) - (a.bitrate || 0);
+        });
+
+      for (const fmt of audioFormats) {
+        let finalUrl = '';
+        if (fmt.url) {
+          finalUrl = fmt.url;
+        } else if (typeof fmt.decipher === 'function') {
+          try {
+            finalUrl = await Promise.resolve(fmt.decipher(yt.session.player));
+          } catch {
+            continue;
+          }
+        }
+        if (!finalUrl) continue;
+
+        const tokenForUrl = cfg.useWebPo ? poToken || sessionPoToken : null;
+        if (tokenForUrl && !finalUrl.includes('pot=')) {
+          finalUrl += `&pot=${encodeURIComponent(tokenForUrl)}`;
+        }
+
+        const entry = {
+          url: finalUrl,
+          itag: fmt.itag ?? null,
+          clientName: `YTJS:${cfg.name}`,
+          mimeType: fmt.mime_type,
+          userAgent: cfg.userAgent,
+          contentLength: Number(fmt.content_length || 0),
+          duration: Number(info?.basic_info?.duration || 0),
+          expiresAt: Date.now() + 30 * 60 * 1000,
+        };
+
+        console.log(
+          `[KaoStream] Resolved ${videoId} via ${entry.clientName} | itag=${entry.itag} | mime=${entry.mimeType} | size=${entry.contentLength} | webPo=${Boolean(tokenForUrl)}`
+        );
+        return entry;
+      }
+
+      const hasSabr = Boolean(info?.streaming_data?.server_abr_streaming_url);
+      lastErr = `YTJS:${cfg.name}: no direct audio stream (sabrOnly=${hasSabr})`;
+      console.warn(`[KaoStream] ${lastErr}`);
+    } catch (err) {
+      lastErr = `YTJS:${cfg.name}: ${err?.message || err}`;
+      console.warn(`[KaoStream] ${lastErr}`);
+    }
+  }
+
+  throw new Error(lastErr);
+}
 
 function pruneStreamCache() {
   const now = Date.now();
@@ -124,7 +261,12 @@ function detectIsLive(video) {
     if (style === 'LIVE') return true;
   }
   const viewText = extractText(video?.viewCountText).toLowerCase();
-  if (!extractText(video?.lengthText) && (viewText.includes('watching') || viewText.includes('live') || viewText.includes('กำลังดู'))) {
+  if (
+    !extractText(video?.lengthText) &&
+    (viewText.includes('watching') ||
+      viewText.includes('live') ||
+      viewText.includes('กำลังดู'))
+  ) {
     return true;
   }
   return false;
@@ -162,8 +304,7 @@ async function searchYouTube(query) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+      'User-Agent': BROWSER_UA,
     },
     body: JSON.stringify({
       context: { client: WEB_CLIENT },
@@ -197,8 +338,7 @@ async function getRelatedTracks(videoId) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+      'User-Agent': BROWSER_UA,
     },
     body: JSON.stringify({
       context: { client: WEB_CLIENT },
@@ -229,7 +369,6 @@ async function getRelatedTracks(videoId) {
       continue;
     }
 
-    // Newer Innertube lockupViewModel fallback
     const lockup = item?.lockupViewModel;
     const lockupId = lockup?.contentId;
     if (lockup && lockupId && !seen.has(lockupId)) {
@@ -269,7 +408,23 @@ async function getRelatedTracks(videoId) {
 
 async function resolveAudioStream(videoId, options = {}) {
   pruneStreamCache();
-  const { poToken, visitorData } = options || {};
+  let { poToken, visitorData } = options || {};
+  let sessionPoToken = poToken;
+
+  const bareCached = streamCache.get(videoId);
+  if (!poToken && !visitorData && bareCached && bareCached.expiresAt > Date.now()) {
+    return bareCached;
+  }
+
+  if (!poToken) {
+    const minted = await poTokenManager.getTokens(videoId);
+    if (minted) {
+      poToken = minted.poToken;
+      sessionPoToken = minted.sessionPoToken || minted.poToken;
+      if (!visitorData) visitorData = minted.visitorData;
+    }
+  }
+
   const cacheKey = `${videoId}:${poToken || ''}:${visitorData || ''}`;
   const cached = streamCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
@@ -278,31 +433,37 @@ async function resolveAudioStream(videoId, options = {}) {
 
   let lastError = 'ไม่สามารถดึงสตรีมเสียงได้';
 
+  // 1. Primary path: youtubei.js (MWEB / WEB / TV) paired with WebPO Token + decipher
+  try {
+    const entry = await resolveViaYoutubeJs(videoId, {
+      visitorData,
+      poToken,
+      sessionPoToken,
+    });
+    pruneStreamCache();
+    streamCache.set(cacheKey, entry);
+    streamCache.set(videoId, entry);
+    return entry;
+  } catch (err) {
+    lastError = err?.message || String(err);
+    console.warn('[KaoStream] youtubei.js resolver failed, falling back to raw clients:', lastError);
+  }
+
+  // 2. Fallback path: raw mobile Innertube clients
   for (const client of STREAM_CLIENTS) {
     try {
-      const clientContext = {
-        ...client.context,
-        client: {
-          ...client.context.client,
-          ...(visitorData ? { visitorData } : {}),
-        },
-      };
-
-      const body = {
-        videoId,
-        context: clientContext,
-        contentCheckOk: true,
-        racyCheckOk: true,
-        ...(poToken ? { serviceIntegrityDimensions: { poToken } } : {}),
-      };
-
       const res = await fetch(`${INNERTUBE_API_BASE}/player?prettyPrint=false`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'User-Agent': client.userAgent,
         },
-        body: JSON.stringify(body),
+        body: JSON.stringify({
+          videoId,
+          context: client.context,
+          contentCheckOk: true,
+          racyCheckOk: true,
+        }),
       });
 
       if (!res.ok) {
@@ -315,7 +476,6 @@ async function resolveAudioStream(videoId, options = {}) {
       const audioFormats = adaptiveFormats
         .filter((f) => typeof f.mimeType === 'string' && f.mimeType.startsWith('audio/') && f.url)
         .sort((a, b) => {
-          // Prefer audio/webm (Opus) because Electron's Chromium supports Opus natively (not proprietary AAC)
           const aWebm = a.mimeType.includes('audio/webm') ? 1 : 0;
           const bWebm = b.mimeType.includes('audio/webm') ? 1 : 0;
           if (aWebm !== bWebm) return bWebm - aWebm;
@@ -324,21 +484,21 @@ async function resolveAudioStream(videoId, options = {}) {
 
       if (audioFormats.length > 0) {
         const best = audioFormats[0];
-        let finalUrl = best.url;
-        if (poToken && !finalUrl.includes('pot=')) {
-          finalUrl += `&pot=${encodeURIComponent(poToken)}`;
-        }
         const entry = {
-          url: finalUrl,
+          url: best.url,
+          itag: best.itag ?? null,
+          clientName: client.name,
           mimeType: best.mimeType,
           userAgent: client.userAgent,
           contentLength: Number(best.contentLength || 0),
           duration: Number(data?.videoDetails?.lengthSeconds || 0),
           expiresAt: Date.now() + 30 * 60 * 1000,
         };
+        console.log(
+          `[KaoStream] Fallback resolved ${videoId} via ${client.name} | itag=${entry.itag} | size=${entry.contentLength}`
+        );
         pruneStreamCache();
         streamCache.set(cacheKey, entry);
-        // Also store under bare videoId so proxy lookup finds the latest resolved entry
         streamCache.set(videoId, entry);
         return entry;
       }
@@ -352,16 +512,18 @@ async function resolveAudioStream(videoId, options = {}) {
   throw new Error(lastError);
 }
 
-const CHUNK_SIZE = 512 * 1024; // 512 KB bounded chunks required by YouTube CDN
+const CHUNK_SIZE = 512 * 1024; // 512 KB bounded chunks
 
 function startAudioProxy() {
   return new Promise((resolve) => {
     proxyServer = http.createServer(async (req, res) => {
       const abortController = new AbortController();
       let closed = false;
-      req.on('close', () => {
-        closed = true;
-        abortController.abort();
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          closed = true;
+          abortController.abort();
+        }
       });
 
       try {
@@ -373,29 +535,48 @@ function startAudioProxy() {
         }
 
         const videoId = decodeURIComponent(parsed.pathname.slice('/stream/'.length));
-        const stream = await resolveAudioStream(videoId);
+        let stream = await resolveAudioStream(videoId);
         let totalSize = stream.contentLength;
 
-        // If contentLength wasn't in metadata, probe first 1KB to read Content-Range total
         if (!totalSize) {
-          const probe = await fetch(stream.url, {
+          let probe = await fetch(stream.url, {
             headers: { 'User-Agent': stream.userAgent, Range: 'bytes=0-1023' },
             signal: abortController.signal,
           });
           if (probe.status === 403 || probe.status === 410) {
-            evictStreamCache(videoId);
             await probe.body?.cancel().catch(() => {});
-            res.writeHead(probe.status);
-            res.end(`Upstream HTTP ${probe.status}`);
-            return;
+            evictStreamCache(videoId);
+            poTokenManager.invalidate();
+            resetYoutubeJsClient();
+            stream = await resolveAudioStream(videoId);
+            totalSize = stream.contentLength;
+            if (!totalSize) {
+              probe = await fetch(stream.url, {
+                headers: { 'User-Agent': stream.userAgent, Range: 'bytes=0-1023' },
+                signal: abortController.signal,
+              });
+              if (probe.status === 403 || probe.status === 410) {
+                await probe.body?.cancel().catch(() => {});
+                res.writeHead(probe.status);
+                res.end(`Upstream HTTP ${probe.status}`);
+                return;
+              }
+            }
           }
-          const cr = probe.headers.get('content-range');
-          const match = cr && cr.match(/\/(\d+)$/);
-          if (match) {
-            totalSize = Number(match[1]);
-            stream.contentLength = totalSize;
+          if (!totalSize) {
+            if (!probe.ok && probe.status !== 206) {
+              const status = probe.status;
+              await probe.body?.cancel().catch(() => {});
+              throw new Error(`Probe HTTP ${status}`);
+            }
+            const cr = probe.headers.get('content-range');
+            const match = cr && cr.match(/\/(\d+)$/);
+            if (match) {
+              totalSize = Number(match[1]);
+              stream.contentLength = totalSize;
+            }
+            await probe.body?.cancel().catch(() => {});
           }
-          await probe.body?.cancel().catch(() => {});
         }
 
         if (!totalSize) {
@@ -420,74 +601,141 @@ function startAudioProxy() {
             res.end();
             return;
           }
-          res.writeHead(206, {
-            'Content-Type': contentType,
-            'Content-Length': String(end - start + 1),
-            'Content-Range': `bytes ${start}-${end}/${totalSize}`,
-            'Accept-Ranges': 'bytes',
-          });
-        } else {
-          res.writeHead(200, {
-            'Content-Type': contentType,
-            'Content-Length': String(totalSize),
-            'Accept-Ranges': 'bytes',
-          });
         }
 
+        const sendHeaders = () => {
+          if (res.headersSent) return;
+          if (rangeHeader) {
+            res.writeHead(206, {
+              'Content-Type': contentType,
+              'Content-Length': String(end - start + 1),
+              'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+              'Accept-Ranges': 'bytes',
+            });
+          } else {
+            res.writeHead(200, {
+              'Content-Type': contentType,
+              'Content-Length': String(totalSize),
+              'Accept-Ranges': 'bytes',
+            });
+          }
+        };
+
         if (req.method === 'HEAD') {
+          sendHeaders();
           res.end();
           return;
         }
 
-        // Stream in bounded 512KB chunks so googlevideo.com always returns 206
-        let pos = start;
-        while (pos <= end && !closed) {
-          const chunkEnd = Math.min(pos + CHUNK_SIZE - 1, end);
-          const upstream = await fetch(stream.url, {
+        const fetchChunk = (from, to) =>
+          fetch(stream.url, {
             headers: {
               'User-Agent': stream.userAgent,
-              Range: `bytes=${pos}-${chunkEnd}`,
+              Range: `bytes=${from}-${to}`,
             },
             signal: abortController.signal,
           });
 
-          if (upstream.status === 403 || upstream.status === 410) {
-            evictStreamCache(videoId);
-            throw new Error(`Upstream HTTP ${upstream.status}`);
-          }
+        let pos = start;
+        let retriedAuth = false;
+        let nextPromise = null;
 
-          if (!upstream.ok && upstream.status !== 206) {
-            throw new Error(`Upstream HTTP ${upstream.status}`);
-          }
+        try {
+          while (pos <= end && !closed) {
+            const chunkEnd = Math.min(pos + CHUNK_SIZE - 1, end);
+            let upstream;
 
-          if (upstream.body) {
-            const reader = upstream.body.getReader();
-            while (!closed) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (!res.write(Buffer.from(value))) {
-                await new Promise((r) => {
-                  const onDone = () => {
-                    res.removeListener('drain', onDone);
-                    req.removeListener('close', onDone);
-                    r();
-                  };
-                  res.once('drain', onDone);
-                  req.once('close', onDone);
-                });
+            if (nextPromise) {
+              const prefetched = await nextPromise;
+              nextPromise = null;
+              if (prefetched.err) throw prefetched.err;
+              upstream = prefetched.res;
+            } else {
+              upstream = await fetchChunk(pos, chunkEnd);
+            }
+
+            if ((upstream.status === 403 || upstream.status === 410) && !retriedAuth) {
+              retriedAuth = true;
+              console.warn(
+                `[KaoStream] Upstream HTTP ${upstream.status} on ${videoId} (${stream.clientName}, itag=${stream.itag}) at byte ${pos}/${totalSize}, refreshing...`
+              );
+              await upstream.body?.cancel().catch(() => {});
+              evictStreamCache(videoId);
+              poTokenManager.invalidate();
+              resetYoutubeJsClient();
+              const refreshed = await resolveAudioStream(videoId);
+              if (
+                res.headersSent &&
+                (refreshed.contentLength !== totalSize || refreshed.itag !== stream.itag)
+              ) {
+                throw new Error(
+                  `Refreshed stream changed format (itag ${stream.itag}->${refreshed.itag}, size ${totalSize}->${refreshed.contentLength})`
+                );
+              }
+              stream = refreshed;
+              upstream = await fetchChunk(pos, chunkEnd);
+            }
+
+            if (upstream.status === 403 || upstream.status === 410) {
+              console.warn(
+                `[KaoStream] Cutoff HTTP ${upstream.status} on ${videoId} (${stream.clientName}, itag=${stream.itag}) at byte ${pos}/${totalSize}`
+              );
+              evictStreamCache(videoId);
+              throw new Error(`Upstream HTTP ${upstream.status} at byte ${pos}`);
+            }
+
+            if (!upstream.ok && upstream.status !== 206) {
+              throw new Error(`Upstream HTTP ${upstream.status} at byte ${pos}`);
+            }
+
+            sendHeaders();
+
+            const nextPos = chunkEnd + 1;
+            if (nextPos <= end && !closed) {
+              const nextEnd = Math.min(nextPos + CHUNK_SIZE - 1, end);
+              nextPromise = fetchChunk(nextPos, nextEnd)
+                .then((r) => ({ res: r, err: null }))
+                .catch((err) => ({ res: null, err }));
+            }
+
+            if (upstream.body) {
+              const reader = upstream.body.getReader();
+              while (!closed) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (!res.write(Buffer.from(value))) {
+                  await new Promise((r) => {
+                    const onDone = () => {
+                      res.removeListener('drain', onDone);
+                      res.removeListener('close', onDone);
+                      r();
+                    };
+                    res.once('drain', onDone);
+                    res.once('close', onDone);
+                  });
+                }
               }
             }
+            pos = nextPos;
           }
-          pos = chunkEnd + 1;
+        } finally {
+          if (nextPromise) {
+            nextPromise
+              .then((p) => p?.res?.body?.cancel().catch(() => {}))
+              .catch(() => {});
+          }
         }
 
-        if (!closed) res.end();
+        if (!closed && res.headersSent) res.end();
       } catch (err) {
         if (closed || err?.name === 'AbortError') return;
+        console.error('[KaoStream] Proxy error:', err?.message || err);
         if (!res.headersSent) {
           res.writeHead(500);
+          res.end(err?.message || 'Stream error');
+        } else {
+          res.destroy();
         }
-        res.end(err.message || 'Stream error');
       }
     });
 
@@ -550,7 +798,15 @@ app.whenReady().then(async () => {
   });
 });
 
+app.on('before-quit', () => {
+  resetYoutubeJsClient();
+  poTokenManager.destroy();
+  if (proxyServer) proxyServer.close();
+});
+
 app.on('window-all-closed', () => {
+  resetYoutubeJsClient();
+  poTokenManager.destroy();
   if (proxyServer) proxyServer.close();
   if (process.platform !== 'darwin') app.quit();
 });

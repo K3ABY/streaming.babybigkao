@@ -1,5 +1,6 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import type { StreamOptions, StreamResult, Track } from '../types';
+import { poTokenManager } from './poToken';
 
 const INNERTUBE_API_BASE = 'https://www.youtube.com/youtubei/v1';
 
@@ -11,23 +12,6 @@ const WEB_CLIENT = {
 };
 
 const STREAM_CLIENTS = [
-  {
-    name: 'IOS',
-    userAgent:
-      'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
-    context: {
-      client: {
-        clientName: 'IOS',
-        clientVersion: '20.10.4',
-        deviceMake: 'Apple',
-        deviceModel: 'iPhone16,2',
-        osName: 'iPhone',
-        osVersion: '18.3.2.22D82',
-        hl: 'en',
-        gl: 'US',
-      },
-    },
-  },
   {
     name: 'ANDROID_VR',
     userAgent:
@@ -41,6 +25,23 @@ const STREAM_CLIENTS = [
         androidSdkVersion: 32,
         osName: 'Android',
         osVersion: '12L',
+        hl: 'en',
+        gl: 'US',
+      },
+    },
+  },
+  {
+    name: 'IOS',
+    userAgent:
+      'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    context: {
+      client: {
+        clientName: 'IOS',
+        clientVersion: '20.10.4',
+        deviceMake: 'Apple',
+        deviceModel: 'iPhone16,2',
+        osName: 'iPhone',
+        osVersion: '18.3.2.22D82',
         hl: 'en',
         gl: 'US',
       },
@@ -111,7 +112,9 @@ function detectIsLive(video: any): boolean {
   const viewText = extractText(video?.viewCountText).toLowerCase();
   if (
     !extractText(video?.lengthText) &&
-    (viewText.includes('watching') || viewText.includes('live') || viewText.includes('กำลังดู'))
+    (viewText.includes('watching') ||
+      viewText.includes('live') ||
+      viewText.includes('กำลังดู'))
   ) {
     return true;
   }
@@ -264,8 +267,18 @@ async function getStreamViaCapacitor(
   options?: StreamOptions
 ): Promise<StreamResult> {
   let lastError = 'ไม่สามารถดึงสตรีมเสียงได้';
-  const poToken = options?.poToken;
-  const visitorData = options?.visitorData;
+  let poToken = options?.poToken;
+  let sessionPoToken = poToken;
+  let visitorData = options?.visitorData;
+
+  if (!poToken) {
+    const minted = await poTokenManager.getTokens(videoId);
+    if (minted) {
+      poToken = minted.poToken;
+      sessionPoToken = minted.sessionPoToken || minted.poToken;
+      if (!visitorData) visitorData = minted.visitorData;
+    }
+  }
 
   for (const client of STREAM_CLIENTS) {
     try {
@@ -288,7 +301,9 @@ async function getStreamViaCapacitor(
           context: clientContext,
           contentCheckOk: true,
           racyCheckOk: true,
-          ...(poToken ? { serviceIntegrityDimensions: { poToken } } : {}),
+          ...(sessionPoToken || poToken
+            ? { serviceIntegrityDimensions: { poToken: sessionPoToken || poToken } }
+            : {}),
         },
       });
 
@@ -376,4 +391,8 @@ export async function getRelatedTracks(videoId: string): Promise<Track[]> {
   }
 
   return [];
+}
+
+export function invalidatePoToken(): void {
+  poTokenManager.invalidate();
 }

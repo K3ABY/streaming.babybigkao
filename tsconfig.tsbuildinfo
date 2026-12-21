@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/types.ts","./src/services/player.ts","./src/services/storage.ts","./src/services/youtube.ts"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/types.ts","./src/services/player.ts","./src/services/potoken.ts","./src/services/storage.ts","./src/services/youtube.ts"],"version":"5.9.3"}
