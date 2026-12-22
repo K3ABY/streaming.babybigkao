@@ -92,7 +92,7 @@ public class LocalAudioProxy {
         }
         serverSocket = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
         port = serverSocket.getLocalPort();
-        clientPool = Executors.newFixedThreadPool(4);
+        clientPool = Executors.newFixedThreadPool(6);
         prefetchPool = Executors.newFixedThreadPool(2);
         running = true;
 
@@ -367,6 +367,7 @@ public class LocalAudioProxy {
 
     private UpstreamChunk fetchUpstreamChunk(StreamEntry entry, long start, long end) throws IOException {
         HttpURLConnection conn = null;
+        boolean reusable = false;
         try {
             conn = (HttpURLConnection) new URL(entry.targetUrl).openConnection();
             conn.setRequestMethod("GET");
@@ -374,6 +375,7 @@ public class LocalAudioProxy {
             conn.setReadTimeout(READ_TIMEOUT_MS);
             conn.setRequestProperty("User-Agent", entry.userAgent);
             conn.setRequestProperty("Range", "bytes=" + start + "-" + end);
+            conn.setRequestProperty("Connection", "keep-alive");
 
             int code = conn.getResponseCode();
             if (code != HttpURLConnection.HTTP_PARTIAL && code != HttpURLConnection.HTTP_OK) {
@@ -389,9 +391,10 @@ public class LocalAudioProxy {
                     baos.write(buf, 0, read);
                 }
             }
+            reusable = true;
             return new UpstreamChunk(code, baos.toByteArray());
         } finally {
-            if (conn != null) {
+            if (conn != null && !reusable) {
                 conn.disconnect();
             }
         }

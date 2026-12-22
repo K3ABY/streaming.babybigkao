@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain, powerSaveBlocker, Tray, Menu, nativeImage }
 const path = require('path');
 const http = require('http');
 const poTokenManager = require('./poToken.cjs');
+const { createSabrAudioManager } = require('./sabrAudio.cjs');
 
 const INVALIDATE_COOLDOWN_MS = 60 * 1000;
 const CHUNK_TIMEOUT_MS = 15 * 1000;
@@ -182,15 +183,15 @@ async function getYoutubeJsClient(visitorData, sessionPoToken) {
   if (!ytShimInstalled && Platform?.shim) {
     Platform.shim.eval = async (data, env) => {
       const output = typeof data === 'string' ? data : data?.output || '';
-      if (!env || /\breturn\b/.test(output.slice(-200))) {
-        return new Function(output)();
-      }
       const properties = [];
-      if (env.n) {
+      if (env?.n) {
         properties.push(`n: exportedVars.nFunction(${JSON.stringify(env.n)})`);
       }
-      if (env.sig) {
+      if (env?.sig) {
         properties.push(`sig: exportedVars.sigFunction(${JSON.stringify(env.sig)})`);
+      }
+      if (properties.length === 0) {
+        return new Function(output)();
       }
       const code = `${output}\nreturn { ${properties.join(', ')} }`;
       return new Function(code)();
@@ -207,6 +208,11 @@ async function getYoutubeJsClient(visitorData, sessionPoToken) {
   ytClientKey = key;
   return ytClient;
 }
+
+const sabrAudio = createSabrAudioManager({
+  poTokenManager,
+  getYoutubeJsClient,
+});
 
 async function resolveViaYoutubeJs(videoId, tokens) {
   const { visitorData, poToken, sessionPoToken } = tokens || {};
@@ -246,16 +252,38 @@ async function resolveViaYoutubeJs(videoId, tokens) {
 
       for (const fmt of audioFormats) {
         let finalUrl = '';
-        if (fmt.url) {
-          finalUrl = fmt.url;
-        } else if (typeof fmt.decipher === 'function') {
+        let deciphered = false;
+        const rawUrl = typeof fmt.url === 'string' ? fmt.url : '';
+
+        // ALWAYS decipher first even when fmt.url exists so the 'n' anti-throttle param is transformed
+        if (typeof fmt.decipher === 'function' && yt.session?.player) {
           try {
-            finalUrl = await Promise.resolve(fmt.decipher(yt.session.player));
-          } catch {
-            continue;
+            const out = await Promise.resolve(fmt.decipher(yt.session.player));
+            if (typeof out === 'string' && out.startsWith('http')) {
+              finalUrl = out;
+              deciphered = true;
+            }
+          } catch (decErr) {
+            console.warn(
+              `[KaoStream] Decipher failed on YTJS:${cfg.name} itag=${fmt.itag}:`,
+              decErr?.message || decErr
+            );
           }
         }
+
+        if (!finalUrl && rawUrl) {
+          finalUrl = rawUrl;
+        }
         if (!finalUrl) continue;
+
+        let nChanged = false;
+        try {
+          const oldN = rawUrl ? new URL(rawUrl).searchParams.get('n') : null;
+          const newN = new URL(finalUrl).searchParams.get('n');
+          nChanged = Boolean(newN && oldN !== newN);
+        } catch {
+          // ignore URL parse issues
+        }
 
         const tokenForUrl = cfg.useWebPo ? poToken || sessionPoToken : null;
         if (tokenForUrl && !finalUrl.includes('pot=')) {
@@ -274,7 +302,7 @@ async function resolveViaYoutubeJs(videoId, tokens) {
         };
 
         console.log(
-          `[KaoStream] Resolved ${videoId} via ${entry.clientName} | itag=${entry.itag} | mime=${entry.mimeType} | size=${entry.contentLength} | webPo=${Boolean(tokenForUrl)}`
+          `[KaoStream] Resolved ${videoId} via ${entry.clientName} | itag=${entry.itag} | size=${entry.contentLength} | webPo=${Boolean(tokenForUrl)} | deciphered=${deciphered} | nChanged=${nChanged}`
         );
         return entry;
       }
@@ -595,7 +623,8 @@ async function resolveAudioStream(videoId, options = {}) {
   throw new Error(lastError);
 }
 
-const CHUNK_SIZE = 512 * 1024; // 512 KB bounded chunks
+const INITIAL_CHUNK_SIZE = 128 * 1024; // 128 KB fast first chunk for instant start/seek
+const CHUNK_SIZE = 512 * 1024; // 512 KB bounded chunks thereafter
 
 function startAudioProxy() {
   return new Promise((resolve) => {
@@ -631,6 +660,27 @@ function startAudioProxy() {
         }
 
         const videoId = decodeURIComponent(parsed.pathname.slice('/stream/'.length));
+
+        try {
+          await sabrAudio.serveHttp(
+            req,
+            res,
+            videoId,
+            CORS_HEADERS,
+            abortController,
+            () => closed
+          );
+          return;
+        } catch (sabrErr) {
+          if (closed || sabrErr?.name === 'AbortError' || res.headersSent) {
+            throw sabrErr;
+          }
+          console.warn(
+            `[KaoStream][SABR] Fallback to direct proxy for ${videoId}:`,
+            sabrErr?.message || sabrErr
+          );
+        }
+
         let stream = await resolveAudioStream(videoId);
         let totalSize = stream.contentLength;
 
@@ -728,6 +778,7 @@ function startAudioProxy() {
         }
 
         const fetchChunkBuffer = async (from, to) => {
+          const t0 = Date.now();
           const upstream = await fetch(stream.url, {
             headers: {
               'User-Agent': stream.userAgent,
@@ -744,9 +795,13 @@ function startAudioProxy() {
             return { status: upstream.status, buffer: null };
           }
 
-          // Download full 512KB chunk into RAM (~80ms) and close upstream immediately
-          // so <audio> drain backpressure can never trigger AbortSignal.timeout(15s)
           const arrBuf = await upstream.arrayBuffer();
+          const elapsed = Date.now() - t0;
+          if (elapsed > 2500) {
+            console.warn(
+              `[KaoStream] Slow chunk (${Math.round(arrBuf.byteLength / 1024)} KB in ${elapsed}ms) on ${videoId} via ${stream.clientName}`
+            );
+          }
           return { status: upstream.status, buffer: Buffer.from(arrBuf) };
         };
 
@@ -774,7 +829,8 @@ function startAudioProxy() {
 
         try {
           while (pos <= end && !closed) {
-            const chunkEnd = Math.min(pos + CHUNK_SIZE - 1, end);
+            const activeChunkSize = pos === start ? INITIAL_CHUNK_SIZE : CHUNK_SIZE;
+            const chunkEnd = Math.min(pos + activeChunkSize - 1, end);
             let result;
 
             const obtainChunk = async () => {
@@ -956,13 +1012,26 @@ app.whenReady().then(async () => {
   });
 
   ipcMain.handle('yt:stream', async (_event, videoId, options) => {
-    const stream = await resolveAudioStream(videoId, options);
-    return {
-      url: `http://127.0.0.1:${proxyPort}/stream/${encodeURIComponent(videoId)}`,
-      mimeType: stream.mimeType,
-      duration: stream.duration,
-      contentLength: stream.contentLength,
-    };
+    try {
+      const session = await sabrAudio.getOrStartSession(videoId);
+      return {
+        url: `http://127.0.0.1:${proxyPort}/stream/${encodeURIComponent(videoId)}`,
+        mimeType: session.mimeType,
+        duration: session.duration,
+        contentLength: session.complete ? session.totalBytes : 0,
+      };
+    } catch (sabrErr) {
+      const msg = sabrErr?.message || String(sabrErr);
+      if (msg.includes('สตรีมสด (LIVE)')) throw sabrErr;
+      console.warn('[KaoStream][SABR] yt:stream fallback:', msg);
+      const stream = await resolveAudioStream(videoId, options);
+      return {
+        url: `http://127.0.0.1:${proxyPort}/stream/${encodeURIComponent(videoId)}`,
+        mimeType: stream.mimeType,
+        duration: stream.duration,
+        contentLength: stream.contentLength,
+      };
+    }
   });
 
   ipcMain.handle('yt:related', async (_event, videoId) => {
@@ -989,6 +1058,7 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   setPowerBlockerActive(false);
+  sabrAudio.destroyAll();
   if (tray) {
     tray.destroy();
     tray = null;
@@ -1000,6 +1070,7 @@ app.on('before-quit', () => {
 
 app.on('window-all-closed', () => {
   setPowerBlockerActive(false);
+  sabrAudio.destroyAll();
   resetYoutubeJsClient();
   poTokenManager.destroy();
   if (proxyServer) proxyServer.close();

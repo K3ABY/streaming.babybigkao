@@ -146,6 +146,7 @@ function createHtmlAudioAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapter 
   audio.preload = 'auto';
 
   let loudnessEnabled = false;
+  let routedLoudness: boolean | null = null;
   let audioCtx: AudioContext | null = null;
   let sourceNode: MediaElementAudioSourceNode | null = null;
   let compressorNode: DynamicsCompressorNode | null = null;
@@ -191,6 +192,7 @@ function createHtmlAudioAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapter 
 
   function applyAudioRouting() {
     if (!audioCtx || !sourceNode || !compressorNode || !makeupGainNode) return;
+    if (routedLoudness === loudnessEnabled) return;
     try {
       sourceNode.disconnect();
       compressorNode.disconnect();
@@ -202,13 +204,14 @@ function createHtmlAudioAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapter 
       } else {
         sourceNode.connect(audioCtx.destination);
       }
+      routedLoudness = loudnessEnabled;
     } catch {
       // Fallback: leave direct route intact
     }
   }
 
   const onPlay = () => {
-    if (loudnessEnabled && ensureWebAudioGraph()) {
+    if (loudnessEnabled && routedLoudness !== true && ensureWebAudioGraph()) {
       applyAudioRouting();
     } else if (audioCtx && audioCtx.state === 'suspended') {
       audioCtx.resume().catch(() => {});
@@ -296,9 +299,27 @@ function createHtmlAudioAdapter(callbacks: PlayerCallbacks): AudioPlayerAdapter 
     supportsLoudnessLeveling: true,
     async loadAndPlay(track, stream, startAtSeconds) {
       pendingSeekSeconds = startAtSeconds && startAtSeconds > 0.5 ? startAtSeconds : null;
-      audio.crossOrigin = 'anonymous';
+      if (stream.url.startsWith('http://127.0.0.1') || stream.url.startsWith('http://localhost')) {
+        audio.crossOrigin = 'anonymous';
+      } else {
+        audio.removeAttribute('crossOrigin');
+      }
       audio.src = stream.url;
       audio.load();
+
+      // If resuming mid-track, seek on loadedmetadata before starting play() to avoid 0:00 blip
+      if (pendingSeekSeconds !== null) {
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            audio.removeEventListener('loadedmetadata', done);
+            audio.removeEventListener('error', done);
+            resolve();
+          };
+          audio.addEventListener('loadedmetadata', done, { once: true });
+          audio.addEventListener('error', done, { once: true });
+        });
+      }
+
       await audio.play();
 
       if ('mediaSession' in navigator) {

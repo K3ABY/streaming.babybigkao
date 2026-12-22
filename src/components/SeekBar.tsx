@@ -1,4 +1,4 @@
-import { memo, useSyncExternalStore } from 'react';
+import { memo, useState, useSyncExternalStore } from 'react';
 import { playbackTimeStore } from '../services/playbackTimeStore';
 import { formatDuration } from '../services/youtube';
 
@@ -21,31 +21,56 @@ export const SeekBar = memo(function SeekBar({
     playbackTimeStore.subscribe,
     playbackTimeStore.getSnapshot
   );
+  const [draftTime, setDraftTime] = useState<number | null>(null);
 
   const effectiveDuration = isLive ? 0 : duration || fallbackDuration || 0;
+  const displayedTime = draftTime !== null ? draftTime : currentTime;
   const seekPercent =
-    effectiveDuration > 0 ? Math.min(100, (currentTime / effectiveDuration) * 100) : 0;
+    effectiveDuration > 0 ? Math.min(100, (displayedTime / effectiveDuration) * 100) : 0;
 
   const sliderBackground = isLive
     ? '#f15e6c'
     : `linear-gradient(to right, #1db954 ${seekPercent}%, #4d4d4d ${seekPercent}%)`;
 
+  const commitSeek = (value?: number) => {
+    const target = value ?? draftTime;
+    setDraftTime(null);
+    if (target !== null && Number.isFinite(target)) {
+      onSeek(target);
+    }
+  };
+
+  const sliderProps = {
+    type: 'range' as const,
+    className: 'range-slider',
+    min: 0,
+    max: effectiveDuration || 100,
+    step: 0.5,
+    value: isLive ? 100 : Math.min(displayedTime, effectiveDuration || 100),
+    disabled: disabled || isLive,
+    style: { background: sliderBackground },
+    onPointerDown: () => setDraftTime(currentTime),
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+      const next = Number(e.target.value);
+      setDraftTime(next);
+    },
+    onPointerUp: (e: React.PointerEvent<HTMLInputElement>) => {
+      commitSeek(Number((e.target as HTMLInputElement).value));
+    },
+    onPointerCancel: () => setDraftTime(null),
+    onKeyUp: (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') {
+        commitSeek(Number((e.target as HTMLInputElement).value));
+      }
+    },
+  };
+
   if (variant === 'fullscreen') {
     return (
       <div className="fs-seek">
-        <input
-          type="range"
-          className="range-slider"
-          min={0}
-          max={effectiveDuration || 100}
-          step={0.5}
-          value={isLive ? 100 : Math.min(currentTime, effectiveDuration || 100)}
-          disabled={disabled || isLive}
-          onChange={(e) => onSeek(Number(e.target.value))}
-          style={{ background: sliderBackground }}
-        />
+        <input {...sliderProps} />
         <div className="fs-time-row">
-          <span>{isLive ? 'LIVE' : formatDuration(currentTime)}</span>
+          <span>{isLive ? 'LIVE' : formatDuration(displayedTime)}</span>
           <span>{isLive ? 'LIVE' : formatDuration(effectiveDuration)}</span>
         </div>
       </div>
@@ -54,18 +79,8 @@ export const SeekBar = memo(function SeekBar({
 
   return (
     <div className="seek-row desktop-only">
-      <span className="time-label">{isLive ? 'LIVE' : formatDuration(currentTime)}</span>
-      <input
-        type="range"
-        className="range-slider"
-        min={0}
-        max={effectiveDuration || 100}
-        step={0.5}
-        value={isLive ? 100 : Math.min(currentTime, effectiveDuration || 100)}
-        disabled={disabled || isLive}
-        onChange={(e) => onSeek(Number(e.target.value))}
-        style={{ background: sliderBackground }}
-      />
+      <span className="time-label">{isLive ? 'LIVE' : formatDuration(displayedTime)}</span>
+      <input {...sliderProps} />
       <span className="time-label">{isLive ? 'LIVE' : formatDuration(effectiveDuration)}</span>
     </div>
   );

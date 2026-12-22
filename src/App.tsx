@@ -54,7 +54,6 @@ type ActiveTab = 'search' | 'liked' | 'playlists';
 const MAX_BEHIND = 20;
 const MAX_AHEAD = 80;
 const MAX_PLAYED_HISTORY = 100;
-const MAX_CONSECUTIVE_FAILURES = 3;
 const STALL_TIMEOUT_MS = 15_000;
 
 const QUICK_SEARCHES = [
@@ -143,9 +142,7 @@ export default function App() {
   const playerRef = useRef<AudioPlayerAdapter | null>(null);
   const loadGenerationRef = useRef(0);
   const playedHistoryRef = useRef<string[]>([]);
-  const consecutiveFailuresRef = useRef(0);
   const recoveredTrackIdRef = useRef<string | null>(null);
-  const autoSkipTimerRef = useRef<number | null>(null);
   const preResolvedIdRef = useRef<string | null>(null);
   const resumedNeedsLoadRef = useRef<boolean>(Boolean(initialSession && initialSession.queueIndex >= 0));
   const resumePositionRef = useRef<number>(initialSession?.currentTime ?? 0);
@@ -228,13 +225,6 @@ export default function App() {
     playedHistoryRef.current = list;
   }, []);
 
-  const clearAutoSkipTimer = useCallback(() => {
-    if (autoSkipTimerRef.current) {
-      window.clearTimeout(autoSkipTimerRef.current);
-      autoSkipTimerRef.current = null;
-    }
-  }, []);
-
   const persistCurrentSession = useCallback(() => {
     const { currentTime } = playbackTimeStore.getSnapshot();
     saveSession({
@@ -306,12 +296,11 @@ export default function App() {
     adapter.setLoudnessLeveling(loudnessRef.current);
 
     return () => {
-      clearAutoSkipTimer();
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       adapter.destroy();
       playerRef.current = null;
     };
-  }, [clearAutoSkipTimer]);
+  }, []);
 
   // Sync audio volume & loudness leveling
   useEffect(() => {
@@ -344,7 +333,6 @@ export default function App() {
       const player = playerRef.current;
       if (!player) return;
 
-      clearAutoSkipTimer();
       resumedNeedsLoadRef.current = false;
 
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -395,7 +383,7 @@ export default function App() {
         }
       }
     },
-    [clearAutoSkipTimer, recordPlayedId]
+    [recordPlayedId]
   );
 
   const advanceTrack = useCallback(
@@ -412,6 +400,9 @@ export default function App() {
       if (isAutoEnd && mode === 'one') {
         const player = playerRef.current;
         if (player) {
+          playbackTimeStore.setTime(0);
+          lastProgressValueRef.current = 0;
+          lastProgressAtRef.current = Date.now();
           await player.seekTo(0).catch(() => {});
           await player.play().catch(() => {});
         }
@@ -522,8 +513,10 @@ export default function App() {
     const current = currentTrackRef.current;
     const { currentTime } = playbackTimeStore.getSnapshot();
     if (player && current && !current.isLive && currentTime > 3) {
-      player.seekTo(0).catch(() => {});
       playbackTimeStore.setTime(0);
+      lastProgressValueRef.current = 0;
+      lastProgressAtRef.current = Date.now();
+      player.seekTo(0).catch(() => {});
       return;
     }
     const q = queueRef.current;
@@ -543,8 +536,6 @@ export default function App() {
     const player = playerRef.current;
     const current = currentTrackRef.current;
     if (!player || !current) return;
-
-    consecutiveFailuresRef.current = 0;
 
     // First Play after restoring a saved session: load stream and seek to saved timestamp
     if (resumedNeedsLoadRef.current) {
@@ -576,7 +567,7 @@ export default function App() {
       const current = currentTrackRef.current;
       const { currentTime } = playbackTimeStore.getSnapshot();
 
-      // Mid-track Auto-Recover (max 1 attempt per track)
+      // Mid-track Auto-Recover (max 1 attempt per track); never auto-skip to another song
       if (
         current &&
         !current.isLive &&
@@ -587,42 +578,21 @@ export default function App() {
         if (Capacitor.getPlatform() === 'android') {
           invalidatePoToken();
         }
-        showToast('สตรีมสะดุด — กำลังกู้คืนเพลงให้อัตโนมัติ...');
+        showToast('สตรีมสะดุด — กำลังกู้คืนเพลงเดิมให้อัตโนมัติ...');
         startTrackPlayback(current, { resumeAt: currentTime, isRecovery: true });
         return;
       }
 
-      // Auto-Skip with 3-consecutive-failures circuit breaker
-      consecutiveFailuresRef.current += 1;
-      if (consecutiveFailuresRef.current < MAX_CONSECUTIVE_FAILURES) {
-        setError(message);
-        showToast(
-          `ข้ามเพลงที่เล่นไม่ได้ (${consecutiveFailuresRef.current}/${MAX_CONSECUTIVE_FAILURES})...`
-        );
-        const genAtFailure = loadGenerationRef.current;
-        clearAutoSkipTimer();
-        autoSkipTimerRef.current = window.setTimeout(() => {
-          if (genAtFailure !== loadGenerationRef.current) return;
-          advanceTrack(false);
-        }, 1500);
-      } else {
-        setError(
-          `หยุดเล่นชั่วคราวหลังเกิดข้อผิดพลาดติดกัน ${MAX_CONSECUTIVE_FAILURES} ครั้ง: ${message}`
-        );
-      }
+      setError(message);
     },
-    [advanceTrack, clearAutoSkipTimer, showToast, startTrackPlayback]
+    [showToast, startTrackPlayback]
   );
 
   // Time tick handler: reset failure counter after 3s clean playback, update watchdog, and pre-resolve next track at 80%
   const handleTimeTick = useCallback((time: number, dur: number) => {
-    if (time > lastProgressValueRef.current + 0.15) {
+    if (Math.abs(time - lastProgressValueRef.current) > 0.15) {
       lastProgressValueRef.current = time;
       lastProgressAtRef.current = Date.now();
-    }
-
-    if (time > 3 && consecutiveFailuresRef.current > 0) {
-      consecutiveFailuresRef.current = 0;
     }
 
     const current = currentTrackRef.current;
@@ -645,11 +615,9 @@ export default function App() {
       advanceTrack(true);
     },
     onNext: () => {
-      consecutiveFailuresRef.current = 0;
       advanceTrack(false);
     },
     onPrev: () => {
-      consecutiveFailuresRef.current = 0;
       handlePrev();
     },
     onTogglePlay: handleTogglePlay,
@@ -661,7 +629,6 @@ export default function App() {
   useEffect(() => {
     const onOffline = () => {
       setIsOffline(true);
-      clearAutoSkipTimer();
       if (isPlayingRef.current) {
         pausedByOfflineRef.current = true;
       }
@@ -670,7 +637,6 @@ export default function App() {
 
     const onOnline = () => {
       setIsOffline(false);
-      consecutiveFailuresRef.current = 0;
       setError(null);
       const current = currentTrackRef.current;
       if (current && (pausedByOfflineRef.current || !isPlayingRef.current)) {
@@ -689,7 +655,7 @@ export default function App() {
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
     };
-  }, [clearAutoSkipTimer, showToast, startTrackPlayback]);
+  }, [showToast, startTrackPlayback]);
 
   // 15-Second Stall Watchdog (runs every 3s while playing non-live tracks)
   useEffect(() => {
@@ -702,7 +668,7 @@ export default function App() {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
 
       const { currentTime } = playbackTimeStore.getSnapshot();
-      if (currentTime > lastProgressValueRef.current + 0.15) {
+      if (Math.abs(currentTime - lastProgressValueRef.current) > 0.15) {
         lastProgressValueRef.current = currentTime;
         lastProgressAtRef.current = Date.now();
         return;
@@ -745,12 +711,16 @@ export default function App() {
         const { currentTime, duration } = playbackTimeStore.getSnapshot();
         const next = Math.min(duration || currentTime + 5, currentTime + 5);
         playbackTimeStore.setTime(next);
+        lastProgressValueRef.current = next;
+        lastProgressAtRef.current = Date.now();
         playerRef.current?.seekTo(next).catch(() => {});
       } else if (e.key === 'ArrowLeft' && currentTrackRef.current && !currentTrackRef.current.isLive) {
         e.preventDefault();
         const { currentTime } = playbackTimeStore.getSnapshot();
         const prev = Math.max(0, currentTime - 5);
         playbackTimeStore.setTime(prev);
+        lastProgressValueRef.current = prev;
+        lastProgressAtRef.current = Date.now();
         playerRef.current?.seekTo(prev).catch(() => {});
       }
     };
@@ -784,8 +754,6 @@ export default function App() {
       const player = playerRef.current;
       if (!player) return;
 
-      consecutiveFailuresRef.current = 0;
-
       if (currentTrackRef.current?.id === track.id && !resumedNeedsLoadRef.current) {
         if (isPlayingRef.current) {
           await player.pause().catch(() => {});
@@ -814,7 +782,6 @@ export default function App() {
     async (index: number) => {
       const q = queueRef.current;
       if (index < 0 || index >= q.length) return;
-      consecutiveFailuresRef.current = 0;
       const bounded = boundQueue(q, index);
       setQueue(bounded.queue);
       setQueueIndex(bounded.queueIndex);
@@ -947,7 +914,6 @@ export default function App() {
   const handleManualRetry = useCallback(() => {
     const current = currentTrackRef.current;
     if (!current) return;
-    consecutiveFailuresRef.current = 0;
     recoveredTrackIdRef.current = null;
     startTrackPlayback(current, { resumeAt: playbackTimeStore.getSnapshot().currentTime });
   }, [startTrackPlayback]);
@@ -1386,10 +1352,7 @@ export default function App() {
             <button
               type="button"
               className="icon-btn"
-              onClick={() => {
-                consecutiveFailuresRef.current = 0;
-                advanceTrack(false);
-              }}
+              onClick={() => advanceTrack(false)}
               disabled={!canGoNext || autoplayLoading}
               aria-label="เพลงถัดไป"
             >
@@ -1652,10 +1615,7 @@ export default function App() {
               <button
                 type="button"
                 className="icon-btn"
-                onClick={() => {
-                  consecutiveFailuresRef.current = 0;
-                  advanceTrack(false);
-                }}
+                onClick={() => advanceTrack(false)}
                 disabled={!canGoNext || autoplayLoading}
                 aria-label="เพลงถัดไป"
               >
